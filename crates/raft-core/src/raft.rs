@@ -149,14 +149,14 @@ impl Raft {
         };
         self.volatile.leader_id = Some(self.config.id);
         self.tick_elapsed = 0;
-        self.broadcast_heartbeat()
+        self.broadcast_heartbeat();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Index, Role, Term};
+    use crate::{Command, Entry, Term};
 
     fn config(seed: u64) -> Config {
         Config {
@@ -168,6 +168,47 @@ mod tests {
             seed,
         }
     }
+
+    fn entry(term: u64) -> Entry {
+        Entry {
+            term: Term(term),
+            command: Command::Data(vec![term as u8]),
+        }
+    }
+
+    fn raft_with_log(terms: &[u64]) -> Raft {
+        let mut r = Raft::new(config(1)).unwrap();
+        for &t in terms {
+            r.persistent.log.append(entry(t));
+        }
+        r
+    }
+
+    fn append_entries_msg(
+        term: u64,
+        prev_index: u64,
+        prev_term: u64,
+        entries: Vec<Entry>,
+    ) -> Message {
+        Message::AppendEntries(AppendEntriesArgs {
+            term: Term(term),
+            leader_id: 1,
+            prev_log_index: Index(prev_index),
+            prev_log_term: Term(prev_term),
+            entries,
+            leader_commit: Index(0),
+        })
+    }
+
+    fn envelope(to: NodeId, message: Message) -> Envelope {
+        Envelope {
+            from: 1,
+            to,
+            message,
+        }
+    }
+
+    // new
 
     #[test]
     fn new_rejects_invalid_config() {
@@ -190,6 +231,8 @@ mod tests {
         assert_eq!(r.tick_elapsed, 0);
         assert!(r.outbox.is_empty());
     }
+
+    // randomness
 
     #[test]
     fn first_timeout_is_in_range_for_many_seeds() {
@@ -230,5 +273,181 @@ mod tests {
         let mut r = Raft::new(config(0)).unwrap();
         r.rng = 0;
         assert_eq!(r.next_u64(), 0xE220_A839_7B1D_CDAF);
+    }
+
+    // start_election
+
+    #[test]
+    fn start_election_becomes_candidate_and_votes_for_self() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.tick_elapsed = 5;
+        r.volatile.leader_id = Some(3);
+        r.start_election();
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1])
+            }
+        );
+        assert_eq!(r.volatile.leader_id, None);
+        assert_eq!(r.tick_elapsed, 0);
+    }
+
+    #[test]
+    fn start_election_sends_one_request_vote_per_peer() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.persistent.current_term = Term(2);
+        r.start_election();
+        let args = RequestVoteArgs {
+            term: Term(3),
+            candidate_id: 1,
+            last_log_index: Index(3),
+            last_log_term: Term(2),
+        };
+        assert_eq!(
+            r.outbox,
+            vec![
+                envelope(2, Message::RequestVote(args.clone())),
+                envelope(3, Message::RequestVote(args)),
+            ]
+        );
+    }
+
+    #[test]
+    fn second_start_election_makes_term_two() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.start_election();
+        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1])
+            }
+        );
+    }
+
+    #[test]
+    fn single_node_becomes_leader_immediately() {
+        let cfg = Config {
+            peers: vec![],
+            ..config(1)
+        };
+        let mut r = Raft::new(cfg).unwrap();
+        r.start_election();
+        assert!(matches!(r.volatile.role, Role::Leader { .. }));
+        assert_eq!(r.volatile.leader_id, Some(1));
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert!(r.outbox.is_empty());
+    }
+
+    // tick
+
+    #[test]
+    fn follower_starts_election_after_exactly_election_timeout_ticks() {
+        let mut r = Raft::new(config(1)).unwrap();
+        for _ in 0..r.election_timeout - 1 {
+            r.tick();
+        }
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.persistent.current_term, Term(0));
+        assert!(r.outbox.is_empty());
+
+        r.tick();
+        assert!(matches!(r.volatile.role, Role::Candidate { .. }));
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.outbox.len(), 2);
+    }
+
+    #[test]
+    fn candidate_that_times_out_starts_a_new_election() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        for _ in 0..r.election_timeout {
+            r.tick();
+        }
+        assert_eq!(r.persistent.current_term, Term(2));
+    }
+
+    #[test]
+    fn leader_sends_heartbeat_every_heartbeat_tick() {
+        let cfg = Config {
+            heartbeat_tick: 3,
+            ..config(1)
+        };
+        let mut r = Raft::new(cfg).unwrap();
+        r.become_leader();
+        r.outbox.clear();
+
+        r.tick();
+        r.tick();
+        assert!(r.outbox.is_empty());
+        assert_eq!(r.tick_elapsed, 2);
+
+        r.tick();
+        assert_eq!(r.outbox.len(), 2);
+        assert_eq!(r.tick_elapsed, 0);
+
+        r.tick();
+        r.tick();
+        r.tick();
+        assert_eq!(r.outbox.len(), 4);
+    }
+
+    // leader heartbeats
+
+    #[test]
+    fn become_leader_with_empty_log_sends_heartbeats() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(1);
+        r.become_leader();
+        let msg = append_entries_msg(1, 0, 0, vec![]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    #[test]
+    fn heartbeat_points_at_end_of_leader_log() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.persistent.current_term = Term(2);
+        r.become_leader();
+        let msg = append_entries_msg(2, 3, 2, vec![]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    #[test]
+    fn lower_next_index_makes_the_same_message_carry_entries() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.persistent.current_term = Term(2);
+        r.become_leader();
+        r.outbox.clear();
+
+        let Role::Leader { next_index, .. } = &mut r.volatile.role else {
+            panic!("expected leader");
+        };
+        next_index.insert(2, Index(2));
+
+        r.broadcast_heartbeat();
+        assert_eq!(
+            r.outbox,
+            vec![
+                envelope(2, append_entries_msg(2, 1, 1, vec![entry(1), entry(2)])),
+                envelope(3, append_entries_msg(2, 3, 2, vec![])),
+            ]
+        );
+    }
+
+    #[test]
+    fn broadcast_heartbeat_does_nothing_unless_leader() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.broadcast_heartbeat();
+        assert!(r.outbox.is_empty());
+
+        r.start_election();
+        r.outbox.clear();
+        r.broadcast_heartbeat();
+        assert!(r.outbox.is_empty());
     }
 }
