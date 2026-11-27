@@ -1,6 +1,32 @@
 use crate::{Entry, Index, NodeId, Term};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    RequestVote(RequestVoteArgs),
+    RequestVoteResults(RequestVoteResults),
+    AppendEntries(AppendEntriesArgs),
+    AppendEntriesResults(AppendEntriesResults),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub message: Message,
+}
+
+impl Message {
+    pub fn term(&self) -> Term {
+        match self {
+            Message::RequestVote(m) => m.term,
+            Message::RequestVoteResults(m) => m.term,
+            Message::AppendEntries(m) => m.term,
+            Message::AppendEntriesResults(m) => m.term,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestVoteArgs {
     pub term: Term,
     pub candidate_id: NodeId,
