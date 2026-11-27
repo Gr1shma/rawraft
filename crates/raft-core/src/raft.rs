@@ -1,7 +1,10 @@
-use crate::{Config, ConfigError, Envelope, PersistentState, VolatileState};
+use std::collections::BTreeSet;
 
-// TODO: Need to remove
-#[allow(dead_code)]
+use crate::{
+    Config, ConfigError, Envelope, Index, Message, NodeId, PersistentState, Role, VolatileState,
+    message::{AppendEntriesArgs, RequestVoteArgs},
+};
+
 #[derive(Debug)]
 pub struct Raft {
     config: Config,
@@ -43,6 +46,110 @@ impl Raft {
         let max = self.config.max_election_tick;
         let width = max - min + 1;
         min + self.next_u64() % width
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_elapsed += 1;
+        match self.volatile.role {
+            Role::Leader { .. } => {
+                if self.tick_elapsed >= self.config.heartbeat_tick {
+                    self.tick_elapsed = 0;
+                    self.broadcast_heartbeat();
+                }
+            }
+            Role::Follower | Role::Candidate { .. } => {
+                if self.tick_elapsed >= self.election_timeout {
+                    self.start_election();
+                }
+            }
+        }
+    }
+
+    fn broadcast_heartbeat(&mut self) {
+        if !matches!(self.volatile.role, Role::Leader { .. }) {
+            return;
+        }
+        for peer in self.config.peers.clone() {
+            self.send_append_entries(peer);
+        }
+    }
+
+    fn send_append_entries(&mut self, peer: NodeId) {
+        let Role::Leader { next_index, .. } = &self.volatile.role else {
+            return;
+        };
+        let Some(&next) = next_index.get(&peer) else {
+            return;
+        };
+
+        let prev_log_index = Index(next.0.saturating_sub(1));
+        let prev_log_term = self
+            .persistent
+            .log
+            .term_at(prev_log_index)
+            .expect("next_index is at most last_log_index + 1");
+
+        let entries = self.persistent.log.entries_from(next).to_vec();
+
+        self.outbox.push(Envelope {
+            from: self.config.id,
+            to: peer,
+            message: Message::AppendEntries(AppendEntriesArgs {
+                term: self.persistent.current_term,
+                leader_id: self.config.id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit: self.volatile.commit_index,
+            }),
+        });
+    }
+
+    fn start_election(&mut self) {
+        self.persistent.current_term = self.persistent.current_term.next();
+        self.persistent.voted_for = Some(self.config.id);
+        self.volatile.role = Role::Candidate {
+            votes_received: BTreeSet::from([self.config.id]),
+        };
+        self.volatile.leader_id = None;
+        self.tick_elapsed = 0;
+        self.election_timeout = self.random_election_timeout();
+
+        let args = RequestVoteArgs {
+            term: self.persistent.current_term,
+            candidate_id: self.config.id,
+            last_log_index: self.persistent.log.last_log_index(),
+            last_log_term: self.persistent.log.last_log_term(),
+        };
+
+        for &peer in &self.config.peers {
+            self.outbox.push(Envelope {
+                from: self.config.id,
+                to: peer,
+                message: Message::RequestVote(args.clone()),
+            });
+        }
+        if 1 >= self.majority() {
+            self.become_leader();
+        }
+    }
+
+    fn majority(&self) -> usize {
+        let cluster_size = self.config.peers.len() + 1;
+        cluster_size / 2 + 1
+    }
+
+    fn become_leader(&mut self) {
+        let next = self.persistent.log.last_log_index().next();
+        let next_index = self.config.peers.iter().map(|&p| (p, next)).collect();
+        let match_index = self.config.peers.iter().map(|&p| (p, Index(0))).collect();
+        self.volatile.role = Role::Leader {
+            next_index,
+            match_index,
+        };
+        self.volatile.leader_id = Some(self.config.id);
+        self.tick_elapsed = 0;
+        self.broadcast_heartbeat()
     }
 }
 
