@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Config, ConfigError, Envelope, Index, Message, NodeId, PersistentState, Role, VolatileState,
-    message::{AppendEntriesArgs, RequestVoteArgs},
+    Config, ConfigError, Envelope, Index, Message, NodeId, PersistentState, Role, Term,
+    VolatileState,
+    message::{AppendEntriesArgs, AppendEntriesResults, RequestVoteArgs, RequestVoteResults},
 };
 
 #[derive(Debug)]
@@ -150,6 +151,122 @@ impl Raft {
         self.volatile.leader_id = Some(self.config.id);
         self.tick_elapsed = 0;
         self.broadcast_heartbeat();
+    }
+
+    pub fn step(&mut self, from: NodeId, message: Message) {
+        if message.term() > self.persistent.current_term {
+            self.become_follower(message.term());
+        }
+
+        match message {
+            Message::RequestVote(args) => self.handle_request_vote(from, args),
+            Message::RequestVoteResults(results) => self.handle_vote_response(from, results),
+            Message::AppendEntries(args) => self.handle_append_entries(from, args),
+            Message::AppendEntriesResults(_) => {}
+        }
+    }
+
+    fn become_follower(&mut self, term: Term) {
+        if term > self.persistent.current_term {
+            self.persistent.current_term = term;
+            self.persistent.voted_for = None;
+        }
+        if !matches!(self.volatile.role, Role::Follower) {
+            self.tick_elapsed = 0;
+            self.election_timeout = self.random_election_timeout();
+        }
+        self.volatile.role = Role::Follower;
+        self.volatile.leader_id = None;
+    }
+
+    fn handle_request_vote(&mut self, from: NodeId, args: RequestVoteArgs) {
+        if args.term < self.persistent.current_term {
+            self.reply_vote(from, false);
+            return;
+        }
+
+        let can_vote = self.persistent.voted_for.is_none()
+            || self.persistent.voted_for == Some(args.candidate_id);
+
+        if can_vote && self.log_is_up_to_date(args.last_log_index, args.last_log_term) {
+            self.persistent.voted_for = Some(args.candidate_id);
+            self.tick_elapsed = 0;
+            self.reply_vote(from, true);
+        } else {
+            self.reply_vote(from, false);
+        }
+    }
+
+    fn reply_vote(&mut self, to: NodeId, vote_granted: bool) {
+        self.outbox.push(Envelope {
+            from: self.config.id,
+            to,
+            message: Message::RequestVoteResults(RequestVoteResults {
+                term: self.persistent.current_term,
+                vote_granted,
+            }),
+        });
+    }
+
+    fn log_is_up_to_date(&self, last_log_index: Index, last_log_term: Term) -> bool {
+        let my_term = self.persistent.log.last_log_term();
+        if last_log_term != my_term {
+            return last_log_term > my_term;
+        }
+        last_log_index >= self.persistent.log.last_log_index()
+    }
+
+    fn handle_vote_response(&mut self, from: NodeId, results: RequestVoteResults) {
+        if results.term != self.persistent.current_term || !results.vote_granted {
+            return;
+        }
+        let Role::Candidate { votes_received } = &mut self.volatile.role else {
+            return;
+        };
+        votes_received.insert(from);
+        let votes = votes_received.len();
+        if votes >= self.majority() {
+            self.become_leader();
+        }
+    }
+
+    fn handle_append_entries(&mut self, from: NodeId, args: AppendEntriesArgs) {
+        if args.term < self.persistent.current_term {
+            self.reply_append(from, false, Index(0));
+            return;
+        }
+        debug_assert!(!matches!(self.volatile.role, Role::Leader { .. }));
+        self.become_follower(self.persistent.current_term);
+        self.tick_elapsed = 0;
+        self.volatile.leader_id = Some(args.leader_id);
+
+        if self.persistent.log.term_at(args.prev_log_index) != Some(args.prev_log_term) {
+            self.reply_append(from, false, Index(0));
+            return;
+        }
+
+        let last_new = Index(args.prev_log_index.0 + args.entries.len() as u64);
+        self.persistent
+            .log
+            .append_entries(args.prev_log_index, args.entries);
+
+        if args.leader_commit > self.volatile.commit_index {
+            self.volatile.commit_index = args.leader_commit.min(last_new)
+        }
+
+        self.reply_append(from, true, last_new);
+    }
+
+    fn reply_append(&mut self, to: NodeId, success: bool, match_index: Index) {
+        self.outbox.push(Envelope {
+            from: self.config.id,
+            to,
+            message: Message::AppendEntriesResults(AppendEntriesResults {
+                term: self.persistent.current_term,
+                success,
+                match_index,
+            }),
+        });
     }
 }
 
