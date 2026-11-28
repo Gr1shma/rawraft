@@ -251,7 +251,7 @@ impl Raft {
             .append_entries(args.prev_log_index, args.entries);
 
         if args.leader_commit > self.volatile.commit_index {
-            self.volatile.commit_index = args.leader_commit.min(last_new)
+            self.volatile.commit_index = args.leader_commit.min(last_new);
         }
 
         self.reply_append(from, true, last_new);
@@ -273,7 +273,7 @@ impl Raft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Command, Entry, Term};
+    use crate::{Command, Entry};
 
     fn config(seed: u64) -> Config {
         Config {
@@ -283,6 +283,13 @@ mod tests {
             max_election_tick: 20,
             heartbeat_tick: 1,
             seed,
+        }
+    }
+
+    fn config5() -> Config {
+        Config {
+            peers: vec![2, 3, 4, 5],
+            ..config(1)
         }
     }
 
@@ -301,6 +308,7 @@ mod tests {
         r
     }
 
+    // Heartbeat sent by node 1 (the leader under test).
     fn append_entries_msg(
         term: u64,
         prev_index: u64,
@@ -314,6 +322,49 @@ mod tests {
             prev_log_term: Term(prev_term),
             entries,
             leader_commit: Index(0),
+        })
+    }
+
+    // AppendEntries received from some other leader.
+    fn append_msg(
+        leader: NodeId,
+        term: u64,
+        prev_index: u64,
+        prev_term: u64,
+        entries: Vec<Entry>,
+        leader_commit: u64,
+    ) -> Message {
+        Message::AppendEntries(AppendEntriesArgs {
+            term: Term(term),
+            leader_id: leader,
+            prev_log_index: Index(prev_index),
+            prev_log_term: Term(prev_term),
+            entries,
+            leader_commit: Index(leader_commit),
+        })
+    }
+
+    fn append_results(term: u64, success: bool, match_index: u64) -> Message {
+        Message::AppendEntriesResults(AppendEntriesResults {
+            term: Term(term),
+            success,
+            match_index: Index(match_index),
+        })
+    }
+
+    fn request_vote(term: u64, candidate: NodeId, last_index: u64, last_term: u64) -> Message {
+        Message::RequestVote(RequestVoteArgs {
+            term: Term(term),
+            candidate_id: candidate,
+            last_log_index: Index(last_index),
+            last_log_term: Term(last_term),
+        })
+    }
+
+    fn vote_results(term: u64, vote_granted: bool) -> Message {
+        Message::RequestVoteResults(RequestVoteResults {
+            term: Term(term),
+            vote_granted,
         })
     }
 
@@ -566,5 +617,408 @@ mod tests {
         r.outbox.clear();
         r.broadcast_heartbeat();
         assert!(r.outbox.is_empty());
+    }
+
+    // become_follower
+
+    #[test]
+    fn become_follower_same_term_keeps_vote() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.become_follower(Term(1));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.voted_for, Some(1));
+    }
+
+    #[test]
+    fn become_follower_higher_term_clears_vote() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.become_follower(Term(2));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.voted_for, None);
+    }
+
+    #[test]
+    fn leader_steps_down_and_resets_timer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(1);
+        r.become_leader();
+        r.tick_elapsed = 3;
+        r.become_follower(Term(2));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.volatile.leader_id, None);
+        assert_eq!(r.tick_elapsed, 0);
+    }
+
+    #[test]
+    fn follower_seeing_higher_term_keeps_its_timer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(1);
+        r.persistent.voted_for = Some(2);
+        r.tick_elapsed = 4;
+        r.become_follower(Term(3));
+        assert_eq!(r.persistent.current_term, Term(3));
+        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.tick_elapsed, 4);
+    }
+
+    // RequestVote receiver
+
+    #[test]
+    fn grants_vote_to_candidate_with_equal_log() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.tick_elapsed = 5;
+        r.step(2, request_vote(1, 2, 0, 0));
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.tick_elapsed, 0);
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(1, true))]);
+    }
+
+    #[test]
+    fn duplicate_request_from_same_candidate_is_granted_again() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(2, request_vote(1, 2, 0, 0));
+        r.step(2, request_vote(1, 2, 0, 0));
+        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(
+            r.outbox,
+            vec![
+                envelope(2, vote_results(1, true)),
+                envelope(2, vote_results(1, true)),
+            ]
+        );
+    }
+
+    #[test]
+    fn different_candidate_in_same_term_is_denied() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(2, request_vote(1, 2, 0, 0));
+        r.step(3, request_vote(1, 3, 0, 0));
+        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(
+            r.outbox,
+            vec![
+                envelope(2, vote_results(1, true)),
+                envelope(3, vote_results(1, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_term_request_is_denied_without_resetting_timer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(3);
+        r.tick_elapsed = 5;
+        r.step(2, request_vote(1, 2, 0, 0));
+        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.tick_elapsed, 5);
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(3, false))]);
+    }
+
+    #[test]
+    fn candidate_with_lower_last_term_is_denied() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.tick_elapsed = 5;
+        r.step(2, request_vote(1, 2, 3, 1));
+        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.tick_elapsed, 5);
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(1, false))]);
+    }
+
+    #[test]
+    fn candidate_with_same_last_term_but_shorter_log_is_denied() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.step(2, request_vote(1, 2, 2, 2));
+        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(1, false))]);
+    }
+
+    #[test]
+    fn candidate_with_equal_log_is_granted() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.step(2, request_vote(1, 2, 3, 2));
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(1, true))]);
+    }
+
+    #[test]
+    fn candidate_with_higher_last_term_wins_even_with_shorter_log() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.step(2, request_vote(1, 2, 1, 3));
+        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.outbox, vec![envelope(2, vote_results(1, true))]);
+    }
+
+    #[test]
+    fn newer_term_lets_follower_vote_again() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(1);
+        r.persistent.voted_for = Some(2);
+        r.step(3, request_vote(2, 3, 0, 0));
+        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.voted_for, Some(3));
+        assert_eq!(r.outbox, vec![envelope(3, vote_results(2, true))]);
+    }
+
+    #[test]
+    fn higher_term_message_makes_candidate_a_follower() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.outbox.clear();
+        r.step(2, vote_results(5, false));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.persistent.current_term, Term(5));
+        assert_eq!(r.persistent.voted_for, None);
+    }
+
+    // vote counting
+
+    #[test]
+    fn three_node_candidate_wins_with_one_grant() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.outbox.clear();
+        r.step(2, vote_results(1, true));
+        assert!(matches!(r.volatile.role, Role::Leader { .. }));
+        assert_eq!(r.volatile.leader_id, Some(1));
+        let msg = append_entries_msg(1, 0, 0, vec![]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    #[test]
+    fn five_node_candidate_needs_two_distinct_grants() {
+        let mut r = Raft::new(config5()).unwrap();
+        r.start_election();
+        r.outbox.clear();
+
+        r.step(2, vote_results(1, true));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1, 2])
+            }
+        );
+
+        r.step(3, vote_results(1, true));
+        assert!(matches!(r.volatile.role, Role::Leader { .. }));
+    }
+
+    #[test]
+    fn duplicate_grant_from_same_peer_counts_once() {
+        let mut r = Raft::new(config5()).unwrap();
+        r.start_election();
+        r.step(2, vote_results(1, true));
+        r.step(2, vote_results(1, true));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1, 2])
+            }
+        );
+    }
+
+    #[test]
+    fn denied_vote_does_not_count() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.step(2, vote_results(1, false));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1])
+            }
+        );
+    }
+
+    #[test]
+    fn grant_from_an_older_term_is_ignored() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.start_election();
+        assert_eq!(r.persistent.current_term, Term(2));
+        r.step(2, vote_results(1, true));
+        assert_eq!(
+            r.volatile.role,
+            Role::Candidate {
+                votes_received: BTreeSet::from([1])
+            }
+        );
+    }
+
+    #[test]
+    fn late_grant_after_winning_changes_nothing() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.step(2, vote_results(1, true));
+        r.outbox.clear();
+        r.step(3, vote_results(1, true));
+        assert!(matches!(r.volatile.role, Role::Leader { .. }));
+        assert!(r.outbox.is_empty());
+    }
+
+    // AppendEntries receiver
+
+    #[test]
+    fn stale_append_entries_is_rejected_without_resetting_timer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(3);
+        r.tick_elapsed = 5;
+        r.volatile.leader_id = Some(3);
+        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        assert_eq!(r.tick_elapsed, 5);
+        assert_eq!(r.volatile.leader_id, Some(3));
+        assert_eq!(r.outbox, vec![envelope(2, append_results(3, false, 0))]);
+    }
+
+    #[test]
+    fn heartbeat_on_empty_log_succeeds_and_resets_timer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.tick_elapsed = 5;
+        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.volatile.leader_id, Some(2));
+        assert_eq!(r.tick_elapsed, 0);
+        assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 0))]);
+    }
+
+    #[test]
+    fn appends_entries_to_empty_log() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        assert_eq!(r.persistent.log.last_log_index(), Index(2));
+        assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 2))]);
+    }
+
+    #[test]
+    fn prev_log_term_mismatch_is_rejected_but_timer_resets() {
+        let mut r = raft_with_log(&[1, 1]);
+        r.tick_elapsed = 5;
+        r.step(2, append_msg(2, 2, 2, 2, vec![entry(2)], 0));
+        assert_eq!(r.persistent.log.last_log_index(), Index(2));
+        assert_eq!(r.tick_elapsed, 0);
+        assert_eq!(r.outbox, vec![envelope(2, append_results(2, false, 0))]);
+    }
+
+    #[test]
+    fn prev_log_index_past_the_end_is_rejected() {
+        let mut r = raft_with_log(&[1, 1]);
+        r.step(2, append_msg(2, 1, 5, 1, vec![entry(1)], 0));
+        assert_eq!(r.persistent.log.last_log_index(), Index(2));
+        assert_eq!(r.outbox, vec![envelope(2, append_results(1, false, 0))]);
+    }
+
+    #[test]
+    fn duplicate_append_entries_is_idempotent() {
+        let mut r = Raft::new(config(1)).unwrap();
+        let msg = append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0);
+        r.step(2, msg.clone());
+        r.step(2, msg);
+        assert_eq!(r.persistent.log.last_log_index(), Index(2));
+        assert_eq!(
+            r.outbox,
+            vec![
+                envelope(2, append_results(1, true, 2)),
+                envelope(2, append_results(1, true, 2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflicting_entries_replace_the_tail() {
+        let mut r = raft_with_log(&[1, 1, 1]);
+        r.step(2, append_msg(2, 2, 1, 1, vec![entry(2), entry(2)], 0));
+        assert_eq!(r.persistent.log.last_log_index(), Index(3));
+        assert_eq!(r.persistent.log.term_at(Index(1)), Some(Term(1)));
+        assert_eq!(r.persistent.log.term_at(Index(2)), Some(Term(2)));
+        assert_eq!(r.persistent.log.term_at(Index(3)), Some(Term(2)));
+        assert_eq!(r.outbox, vec![envelope(2, append_results(2, true, 3))]);
+    }
+
+    #[test]
+    fn leader_commit_moves_commit_index_up_to_last_new_entry() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(
+            2,
+            append_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 2),
+        );
+        assert_eq!(r.volatile.commit_index, Index(2));
+    }
+
+    #[test]
+    fn commit_index_is_capped_at_last_new_entry() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(
+            2,
+            append_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 9),
+        );
+        assert_eq!(r.volatile.commit_index, Index(3));
+    }
+
+    #[test]
+    fn commit_index_never_goes_backwards() {
+        let mut r = raft_with_log(&[1, 1, 1]);
+        r.volatile.commit_index = Index(2);
+        r.step(2, append_msg(2, 1, 3, 1, vec![], 1));
+        assert_eq!(r.volatile.commit_index, Index(2));
+    }
+
+    #[test]
+    fn candidate_steps_down_for_leader_of_same_term_and_keeps_its_vote() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.outbox.clear();
+        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(r.volatile.leader_id, Some(2));
+        assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 0))]);
+    }
+
+    #[test]
+    fn higher_term_append_entries_updates_term_and_clears_vote() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.current_term = Term(1);
+        r.persistent.voted_for = Some(3);
+        r.step(2, append_msg(2, 2, 0, 0, vec![], 0));
+        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.volatile.leader_id, Some(2));
+    }
+
+    #[test]
+    fn leader_heartbeat_is_accepted_by_follower() {
+        let mut leader = Raft::new(config(1)).unwrap();
+        leader.persistent.current_term = Term(1);
+        leader.become_leader();
+        let to_follower = leader
+            .outbox
+            .iter()
+            .find(|e| e.to == 2)
+            .unwrap()
+            .message
+            .clone();
+
+        let follower_cfg = Config {
+            id: 2,
+            peers: vec![1, 3],
+            ..config(1)
+        };
+        let mut follower = Raft::new(follower_cfg).unwrap();
+        follower.step(1, to_follower);
+
+        assert_eq!(follower.persistent.current_term, Term(1));
+        assert_eq!(follower.volatile.leader_id, Some(1));
+        assert_eq!(
+            follower.outbox,
+            vec![Envelope {
+                from: 2,
+                to: 1,
+                message: append_results(1, true, 0),
+            }]
+        );
     }
 }
