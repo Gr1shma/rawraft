@@ -15,10 +15,15 @@ pub enum Role {
     },
 }
 
-#[derive(Debug, Default)]
-pub struct PersistentState {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardState {
     pub current_term: Term,
     pub voted_for: Option<NodeId>,
+}
+
+#[derive(Debug, Default)]
+pub struct PersistentState {
+    pub hard_state: HardState,
     pub log: Log,
 }
 

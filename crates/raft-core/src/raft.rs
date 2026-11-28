@@ -96,7 +96,7 @@ impl Raft {
             from: self.config.id,
             to: peer,
             message: Message::AppendEntries(AppendEntriesArgs {
-                term: self.persistent.current_term,
+                term: self.persistent.hard_state.current_term,
                 leader_id: self.config.id,
                 prev_log_index,
                 prev_log_term,
@@ -107,8 +107,8 @@ impl Raft {
     }
 
     fn start_election(&mut self) {
-        self.persistent.current_term = self.persistent.current_term.next();
-        self.persistent.voted_for = Some(self.config.id);
+        self.persistent.hard_state.current_term = self.persistent.hard_state.current_term.next();
+        self.persistent.hard_state.voted_for = Some(self.config.id);
         self.volatile.role = Role::Candidate {
             votes_received: BTreeSet::from([self.config.id]),
         };
@@ -117,7 +117,7 @@ impl Raft {
         self.election_timeout = self.random_election_timeout();
 
         let args = RequestVoteArgs {
-            term: self.persistent.current_term,
+            term: self.persistent.hard_state.current_term,
             candidate_id: self.config.id,
             last_log_index: self.persistent.log.last_log_index(),
             last_log_term: self.persistent.log.last_log_term(),
@@ -154,7 +154,7 @@ impl Raft {
     }
 
     pub fn step(&mut self, from: NodeId, message: Message) {
-        if message.term() > self.persistent.current_term {
+        if message.term() > self.persistent.hard_state.current_term {
             self.become_follower(message.term());
         }
 
@@ -167,9 +167,9 @@ impl Raft {
     }
 
     fn become_follower(&mut self, term: Term) {
-        if term > self.persistent.current_term {
-            self.persistent.current_term = term;
-            self.persistent.voted_for = None;
+        if term > self.persistent.hard_state.current_term {
+            self.persistent.hard_state.current_term = term;
+            self.persistent.hard_state.voted_for = None;
         }
         if !matches!(self.volatile.role, Role::Follower) {
             self.tick_elapsed = 0;
@@ -180,16 +180,16 @@ impl Raft {
     }
 
     fn handle_request_vote(&mut self, from: NodeId, args: RequestVoteArgs) {
-        if args.term < self.persistent.current_term {
+        if args.term < self.persistent.hard_state.current_term {
             self.reply_vote(from, false);
             return;
         }
 
-        let can_vote = self.persistent.voted_for.is_none()
-            || self.persistent.voted_for == Some(args.candidate_id);
+        let can_vote = self.persistent.hard_state.voted_for.is_none()
+            || self.persistent.hard_state.voted_for == Some(args.candidate_id);
 
         if can_vote && self.log_is_up_to_date(args.last_log_index, args.last_log_term) {
-            self.persistent.voted_for = Some(args.candidate_id);
+            self.persistent.hard_state.voted_for = Some(args.candidate_id);
             self.tick_elapsed = 0;
             self.reply_vote(from, true);
         } else {
@@ -202,7 +202,7 @@ impl Raft {
             from: self.config.id,
             to,
             message: Message::RequestVoteResults(RequestVoteResults {
-                term: self.persistent.current_term,
+                term: self.persistent.hard_state.current_term,
                 vote_granted,
             }),
         });
@@ -217,7 +217,7 @@ impl Raft {
     }
 
     fn handle_vote_response(&mut self, from: NodeId, results: RequestVoteResults) {
-        if results.term != self.persistent.current_term || !results.vote_granted {
+        if results.term != self.persistent.hard_state.current_term || !results.vote_granted {
             return;
         }
         let Role::Candidate { votes_received } = &mut self.volatile.role else {
@@ -231,12 +231,12 @@ impl Raft {
     }
 
     fn handle_append_entries(&mut self, from: NodeId, args: AppendEntriesArgs) {
-        if args.term < self.persistent.current_term {
+        if args.term < self.persistent.hard_state.current_term {
             self.reply_append(from, false, Index(0));
             return;
         }
         debug_assert!(!matches!(self.volatile.role, Role::Leader { .. }));
-        self.become_follower(self.persistent.current_term);
+        self.become_follower(self.persistent.hard_state.current_term);
         self.tick_elapsed = 0;
         self.volatile.leader_id = Some(args.leader_id);
 
@@ -262,7 +262,7 @@ impl Raft {
             from: self.config.id,
             to,
             message: Message::AppendEntriesResults(AppendEntriesResults {
-                term: self.persistent.current_term,
+                term: self.persistent.hard_state.current_term,
                 success,
                 match_index,
             }),
@@ -391,8 +391,8 @@ mod tests {
     fn new_starts_as_follower_with_initial_state() {
         let r = Raft::new(config(1)).unwrap();
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(0));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.current_term, Term(0));
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.persistent.log.last_log_index(), Index(0));
         assert_eq!(r.volatile.commit_index, Index(0));
         assert_eq!(r.volatile.last_applied, Index(0));
@@ -451,8 +451,8 @@ mod tests {
         r.tick_elapsed = 5;
         r.volatile.leader_id = Some(3);
         r.start_election();
-        assert_eq!(r.persistent.current_term, Term(1));
-        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(1));
         assert_eq!(
             r.volatile.role,
             Role::Candidate {
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn start_election_sends_one_request_vote_per_peer() {
         let mut r = raft_with_log(&[1, 1, 2]);
-        r.persistent.current_term = Term(2);
+        r.persistent.hard_state.current_term = Term(2);
         r.start_election();
         let args = RequestVoteArgs {
             term: Term(3),
@@ -488,8 +488,8 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.start_election();
         r.start_election();
-        assert_eq!(r.persistent.current_term, Term(2));
-        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(1));
         assert_eq!(
             r.volatile.role,
             Role::Candidate {
@@ -508,7 +508,7 @@ mod tests {
         r.start_election();
         assert!(matches!(r.volatile.role, Role::Leader { .. }));
         assert_eq!(r.volatile.leader_id, Some(1));
-        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
         assert!(r.outbox.is_empty());
     }
 
@@ -521,12 +521,12 @@ mod tests {
             r.tick();
         }
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(0));
+        assert_eq!(r.persistent.hard_state.current_term, Term(0));
         assert!(r.outbox.is_empty());
 
         r.tick();
         assert!(matches!(r.volatile.role, Role::Candidate { .. }));
-        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
         assert_eq!(r.outbox.len(), 2);
     }
 
@@ -537,7 +537,7 @@ mod tests {
         for _ in 0..r.election_timeout {
             r.tick();
         }
-        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
     }
 
     #[test]
@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn become_leader_with_empty_log_sends_heartbeats() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(1);
+        r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
         let msg = append_entries_msg(1, 0, 0, vec![]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn heartbeat_points_at_end_of_leader_log() {
         let mut r = raft_with_log(&[1, 1, 2]);
-        r.persistent.current_term = Term(2);
+        r.persistent.hard_state.current_term = Term(2);
         r.become_leader();
         let msg = append_entries_msg(2, 3, 2, vec![]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn lower_next_index_makes_the_same_message_carry_entries() {
         let mut r = raft_with_log(&[1, 1, 2]);
-        r.persistent.current_term = Term(2);
+        r.persistent.hard_state.current_term = Term(2);
         r.become_leader();
         r.outbox.clear();
 
@@ -627,8 +627,8 @@ mod tests {
         r.start_election();
         r.become_follower(Term(1));
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(1));
-        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(1));
     }
 
     #[test]
@@ -637,14 +637,14 @@ mod tests {
         r.start_election();
         r.become_follower(Term(2));
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(2));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.voted_for, None);
     }
 
     #[test]
     fn leader_steps_down_and_resets_timer() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(1);
+        r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
         r.tick_elapsed = 3;
         r.become_follower(Term(2));
@@ -656,12 +656,12 @@ mod tests {
     #[test]
     fn follower_seeing_higher_term_keeps_its_timer() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(1);
-        r.persistent.voted_for = Some(2);
+        r.persistent.hard_state.current_term = Term(1);
+        r.persistent.hard_state.voted_for = Some(2);
         r.tick_elapsed = 4;
         r.become_follower(Term(3));
-        assert_eq!(r.persistent.current_term, Term(3));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.current_term, Term(3));
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.tick_elapsed, 4);
     }
 
@@ -672,8 +672,8 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.tick_elapsed = 5;
         r.step(2, request_vote(1, 2, 0, 0));
-        assert_eq!(r.persistent.current_term, Term(1));
-        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(2));
         assert_eq!(r.tick_elapsed, 0);
         assert_eq!(r.outbox, vec![envelope(2, vote_results(1, true))]);
     }
@@ -683,7 +683,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(2, request_vote(1, 2, 0, 0));
         r.step(2, request_vote(1, 2, 0, 0));
-        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(2));
         assert_eq!(
             r.outbox,
             vec![
@@ -698,7 +698,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(2, request_vote(1, 2, 0, 0));
         r.step(3, request_vote(1, 3, 0, 0));
-        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(2));
         assert_eq!(
             r.outbox,
             vec![
@@ -711,10 +711,10 @@ mod tests {
     #[test]
     fn stale_term_request_is_denied_without_resetting_timer() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(3);
+        r.persistent.hard_state.current_term = Term(3);
         r.tick_elapsed = 5;
         r.step(2, request_vote(1, 2, 0, 0));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.tick_elapsed, 5);
         assert_eq!(r.outbox, vec![envelope(2, vote_results(3, false))]);
     }
@@ -724,7 +724,7 @@ mod tests {
         let mut r = raft_with_log(&[1, 1, 2]);
         r.tick_elapsed = 5;
         r.step(2, request_vote(1, 2, 3, 1));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.tick_elapsed, 5);
         assert_eq!(r.outbox, vec![envelope(2, vote_results(1, false))]);
     }
@@ -733,7 +733,7 @@ mod tests {
     fn candidate_with_same_last_term_but_shorter_log_is_denied() {
         let mut r = raft_with_log(&[1, 1, 2]);
         r.step(2, request_vote(1, 2, 2, 2));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.outbox, vec![envelope(2, vote_results(1, false))]);
     }
 
@@ -748,18 +748,18 @@ mod tests {
     fn candidate_with_higher_last_term_wins_even_with_shorter_log() {
         let mut r = raft_with_log(&[1, 1, 2]);
         r.step(2, request_vote(1, 2, 1, 3));
-        assert_eq!(r.persistent.voted_for, Some(2));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(2));
         assert_eq!(r.outbox, vec![envelope(2, vote_results(1, true))]);
     }
 
     #[test]
     fn newer_term_lets_follower_vote_again() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(1);
-        r.persistent.voted_for = Some(2);
+        r.persistent.hard_state.current_term = Term(1);
+        r.persistent.hard_state.voted_for = Some(2);
         r.step(3, request_vote(2, 3, 0, 0));
-        assert_eq!(r.persistent.current_term, Term(2));
-        assert_eq!(r.persistent.voted_for, Some(3));
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(3));
         assert_eq!(r.outbox, vec![envelope(3, vote_results(2, true))]);
     }
 
@@ -770,8 +770,8 @@ mod tests {
         r.outbox.clear();
         r.step(2, vote_results(5, false));
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(5));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.current_term, Term(5));
+        assert_eq!(r.persistent.hard_state.voted_for, None);
     }
 
     // vote counting
@@ -838,7 +838,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.start_election();
         r.start_election();
-        assert_eq!(r.persistent.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
         r.step(2, vote_results(1, true));
         assert_eq!(
             r.volatile.role,
@@ -864,7 +864,7 @@ mod tests {
     #[test]
     fn stale_append_entries_is_rejected_without_resetting_timer() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(3);
+        r.persistent.hard_state.current_term = Term(3);
         r.tick_elapsed = 5;
         r.volatile.leader_id = Some(3);
         r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
@@ -878,7 +878,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.tick_elapsed = 5;
         r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
-        assert_eq!(r.persistent.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
         assert_eq!(r.volatile.leader_id, Some(2));
         assert_eq!(r.tick_elapsed, 0);
         assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 0))]);
@@ -972,8 +972,8 @@ mod tests {
         r.outbox.clear();
         r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
         assert_eq!(r.volatile.role, Role::Follower);
-        assert_eq!(r.persistent.current_term, Term(1));
-        assert_eq!(r.persistent.voted_for, Some(1));
+        assert_eq!(r.persistent.hard_state.current_term, Term(1));
+        assert_eq!(r.persistent.hard_state.voted_for, Some(1));
         assert_eq!(r.volatile.leader_id, Some(2));
         assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 0))]);
     }
@@ -981,18 +981,18 @@ mod tests {
     #[test]
     fn higher_term_append_entries_updates_term_and_clears_vote() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.persistent.current_term = Term(1);
-        r.persistent.voted_for = Some(3);
+        r.persistent.hard_state.current_term = Term(1);
+        r.persistent.hard_state.voted_for = Some(3);
         r.step(2, append_msg(2, 2, 0, 0, vec![], 0));
-        assert_eq!(r.persistent.current_term, Term(2));
-        assert_eq!(r.persistent.voted_for, None);
+        assert_eq!(r.persistent.hard_state.current_term, Term(2));
+        assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.volatile.leader_id, Some(2));
     }
 
     #[test]
     fn leader_heartbeat_is_accepted_by_follower() {
         let mut leader = Raft::new(config(1)).unwrap();
-        leader.persistent.current_term = Term(1);
+        leader.persistent.hard_state.current_term = Term(1);
         leader.become_leader();
         let to_follower = leader
             .outbox
@@ -1010,7 +1010,7 @@ mod tests {
         let mut follower = Raft::new(follower_cfg).unwrap();
         follower.step(1, to_follower);
 
-        assert_eq!(follower.persistent.current_term, Term(1));
+        assert_eq!(follower.persistent.hard_state.current_term, Term(1));
         assert_eq!(follower.volatile.leader_id, Some(1));
         assert_eq!(
             follower.outbox,
