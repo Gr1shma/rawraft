@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
-files=$(git diff --cached --name-only --diff-filter=ACM -- '*.rs')
-cargo fmt --all
-[ -z "$files" ] || git add $files
+staged=$(git diff --cached --name-only --diff-filter=ACM -- '*.rs')
+if [ -n "$staged" ] && [ -z "$(git diff --name-only -- $staged)" ]; then
+  cargo fmt --all
+  git add $staged
+else
+  cargo fmt --all --check
+fi
 cargo clippy -q --workspace --all-targets -- -D warnings

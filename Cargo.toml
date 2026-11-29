@@ -9,3 +9,6 @@ edition = "2024"
 [workspace.dependencies]
 # external
 thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
