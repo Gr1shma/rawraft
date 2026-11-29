@@ -37,6 +37,22 @@ impl Raft {
         Ok(raft)
     }
 
+    pub fn id(&self) -> NodeId {
+        self.config.id
+    }
+
+    pub fn role(&self) -> &Role {
+        &self.volatile.role
+    }
+
+    pub fn current_term(&self) -> Term {
+        self.persistent.hard_state.current_term
+    }
+
+    pub fn leader_id(&self) -> Option<NodeId> {
+        self.volatile.leader_id
+    }
+
     fn next_u64(&mut self) -> u64 {
         self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng;
@@ -163,7 +179,7 @@ impl Raft {
 
         match message {
             Message::RequestVote(args) => self.handle_request_vote(from, args),
-            Message::RequestVoteResults(results) => self.handle_vote_response(from, results),
+            Message::RequestVoteResults(results) => self.handle_vote_results(from, results),
             Message::AppendEntries(args) => self.handle_append_entries(from, args),
             Message::AppendEntriesResults(_) => {}
         }
@@ -177,11 +193,15 @@ impl Raft {
         let entries_from = log.unstable_from();
         let entries = log.entries_from(entries_from).to_vec();
 
-        let to_appy = (self.volatile.commit_index.0 - self.volatile.last_applied.0) as usize;
+        let to_apply = self
+            .volatile
+            .commit_index
+            .0
+            .saturating_sub(self.volatile.last_applied.0) as usize;
         let committed_entries = log
             .entries_from(self.volatile.last_applied.next())
             .iter()
-            .take(to_appy)
+            .take(to_apply)
             .cloned()
             .collect();
 
@@ -198,10 +218,13 @@ impl Raft {
         if let Some(hs) = &rd.hard_state {
             self.last_saved = hs.clone();
         }
-        let saved_to = Index(rd.entries_from.0 + rd.entries.len() as u64 - 1);
-        self.persistent.log.mark_stable(saved_to);
-        self.volatile.last_applied =
-            Index(self.volatile.last_applied.0 + rd.committed_entries.len() as u64)
+        if !rd.entries.is_empty() {
+            debug_assert_eq!(rd.entries_from, self.persistent.log.unstable_from());
+            let saved_to = Index(rd.entries_from.0 + rd.entries.len() as u64 - 1);
+            self.persistent.log.mark_stable(saved_to);
+        }
+        let applied = self.volatile.last_applied.0 + rd.committed_entries.len() as u64;
+        self.volatile.last_applied = Index(applied.min(self.volatile.commit_index.0));
     }
 
     fn become_follower(&mut self, term: Term) {
@@ -254,7 +277,7 @@ impl Raft {
         last_log_index >= self.persistent.log.last_log_index()
     }
 
-    fn handle_vote_response(&mut self, from: NodeId, results: RequestVoteResults) {
+    fn handle_vote_results(&mut self, from: NodeId, results: RequestVoteResults) {
         if results.term != self.persistent.hard_state.current_term || !results.vote_granted {
             return;
         }
@@ -324,7 +347,7 @@ mod tests {
         }
     }
 
-    fn config5() -> Config {
+    fn five_node_config() -> Config {
         Config {
             peers: vec![2, 3, 4, 5],
             ..config(1)
@@ -347,7 +370,7 @@ mod tests {
     }
 
     // Heartbeat sent by node 1 (the leader under test).
-    fn append_entries_msg(
+    fn leader_heartbeat_msg(
         term: u64,
         prev_index: u64,
         prev_term: u64,
@@ -364,7 +387,7 @@ mod tests {
     }
 
     // AppendEntries received from some other leader.
-    fn append_msg(
+    fn append_from_msg(
         leader: NodeId,
         term: u64,
         prev_index: u64,
@@ -436,6 +459,25 @@ mod tests {
         assert_eq!(r.volatile.last_applied, Index(0));
         assert_eq!(r.tick_elapsed, 0);
         assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn accessors_report_fresh_node_state() {
+        let cfg = config(1);
+        let r = Raft::new(cfg.clone()).unwrap();
+        assert_eq!(r.id(), cfg.id);
+        assert_eq!(r.role(), &Role::Follower);
+        assert_eq!(r.current_term(), Term(0));
+        assert_eq!(r.leader_id(), None);
+    }
+
+    #[test]
+    fn accessors_reflect_candidate_state_after_start_election() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        assert!(matches!(r.role(), Role::Candidate { .. }));
+        assert_eq!(r.current_term(), Term(1));
+        assert_eq!(r.leader_id(), None);
     }
 
     // randomness
@@ -610,7 +652,21 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
-        let msg = append_entries_msg(1, 0, 0, vec![]);
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = &r.volatile.role
+        else {
+            panic!("expected leader");
+        };
+        for &peer in &r.config.peers {
+            assert_eq!(match_index.get(&peer), Some(&Index(0)));
+            assert_eq!(
+                next_index.get(&peer),
+                Some(&Index(r.persistent.log.last_log_index().0 + 1))
+            );
+        }
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
@@ -619,7 +675,21 @@ mod tests {
         let mut r = raft_with_log(&[1, 1, 2]);
         r.persistent.hard_state.current_term = Term(2);
         r.become_leader();
-        let msg = append_entries_msg(2, 3, 2, vec![]);
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = &r.volatile.role
+        else {
+            panic!("expected leader");
+        };
+        for &peer in &r.config.peers {
+            assert_eq!(match_index.get(&peer), Some(&Index(0)));
+            assert_eq!(
+                next_index.get(&peer),
+                Some(&Index(r.persistent.log.last_log_index().0 + 1))
+            );
+        }
+        let msg = leader_heartbeat_msg(2, 3, 2, vec![]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
@@ -639,8 +709,8 @@ mod tests {
         assert_eq!(
             r.outbox,
             vec![
-                envelope(2, append_entries_msg(2, 1, 1, vec![entry(1), entry(2)])),
-                envelope(3, append_entries_msg(2, 3, 2, vec![])),
+                envelope(2, leader_heartbeat_msg(2, 1, 1, vec![entry(1), entry(2)])),
+                envelope(3, leader_heartbeat_msg(2, 3, 2, vec![])),
             ]
         );
     }
@@ -822,13 +892,13 @@ mod tests {
         r.step(2, vote_results(1, true));
         assert!(matches!(r.volatile.role, Role::Leader { .. }));
         assert_eq!(r.volatile.leader_id, Some(1));
-        let msg = append_entries_msg(1, 0, 0, vec![]);
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
     #[test]
     fn five_node_candidate_needs_two_distinct_grants() {
-        let mut r = Raft::new(config5()).unwrap();
+        let mut r = Raft::new(five_node_config()).unwrap();
         r.start_election();
         r.outbox.clear();
 
@@ -846,7 +916,7 @@ mod tests {
 
     #[test]
     fn duplicate_grant_from_same_peer_counts_once() {
-        let mut r = Raft::new(config5()).unwrap();
+        let mut r = Raft::new(five_node_config()).unwrap();
         r.start_election();
         r.step(2, vote_results(1, true));
         r.step(2, vote_results(1, true));
@@ -905,7 +975,7 @@ mod tests {
         r.persistent.hard_state.current_term = Term(3);
         r.tick_elapsed = 5;
         r.volatile.leader_id = Some(3);
-        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![], 0));
         assert_eq!(r.tick_elapsed, 5);
         assert_eq!(r.volatile.leader_id, Some(3));
         assert_eq!(r.outbox, vec![envelope(2, append_results(3, false, 0))]);
@@ -915,7 +985,7 @@ mod tests {
     fn heartbeat_on_empty_log_succeeds_and_resets_timer() {
         let mut r = Raft::new(config(1)).unwrap();
         r.tick_elapsed = 5;
-        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![], 0));
         assert_eq!(r.persistent.hard_state.current_term, Term(1));
         assert_eq!(r.volatile.leader_id, Some(2));
         assert_eq!(r.tick_elapsed, 0);
@@ -925,7 +995,7 @@ mod tests {
     #[test]
     fn appends_entries_to_empty_log() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
         assert_eq!(r.persistent.log.last_log_index(), Index(2));
         assert_eq!(r.outbox, vec![envelope(2, append_results(1, true, 2))]);
     }
@@ -934,7 +1004,7 @@ mod tests {
     fn prev_log_term_mismatch_is_rejected_but_timer_resets() {
         let mut r = raft_with_log(&[1, 1]);
         r.tick_elapsed = 5;
-        r.step(2, append_msg(2, 2, 2, 2, vec![entry(2)], 0));
+        r.step(2, append_from_msg(2, 2, 2, 2, vec![entry(2)], 0));
         assert_eq!(r.persistent.log.last_log_index(), Index(2));
         assert_eq!(r.tick_elapsed, 0);
         assert_eq!(r.outbox, vec![envelope(2, append_results(2, false, 0))]);
@@ -943,7 +1013,7 @@ mod tests {
     #[test]
     fn prev_log_index_past_the_end_is_rejected() {
         let mut r = raft_with_log(&[1, 1]);
-        r.step(2, append_msg(2, 1, 5, 1, vec![entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 5, 1, vec![entry(1)], 0));
         assert_eq!(r.persistent.log.last_log_index(), Index(2));
         assert_eq!(r.outbox, vec![envelope(2, append_results(1, false, 0))]);
     }
@@ -951,7 +1021,7 @@ mod tests {
     #[test]
     fn duplicate_append_entries_is_idempotent() {
         let mut r = Raft::new(config(1)).unwrap();
-        let msg = append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0);
+        let msg = append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0);
         r.step(2, msg.clone());
         r.step(2, msg);
         assert_eq!(r.persistent.log.last_log_index(), Index(2));
@@ -967,7 +1037,7 @@ mod tests {
     #[test]
     fn conflicting_entries_replace_the_tail() {
         let mut r = raft_with_log(&[1, 1, 1]);
-        r.step(2, append_msg(2, 2, 1, 1, vec![entry(2), entry(2)], 0));
+        r.step(2, append_from_msg(2, 2, 1, 1, vec![entry(2), entry(2)], 0));
         assert_eq!(r.persistent.log.last_log_index(), Index(3));
         assert_eq!(r.persistent.log.term_at(Index(1)), Some(Term(1)));
         assert_eq!(r.persistent.log.term_at(Index(2)), Some(Term(2)));
@@ -980,7 +1050,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(
             2,
-            append_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 2),
+            append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 2),
         );
         assert_eq!(r.volatile.commit_index, Index(2));
     }
@@ -990,7 +1060,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(
             2,
-            append_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 9),
+            append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1), entry(1)], 9),
         );
         assert_eq!(r.volatile.commit_index, Index(3));
     }
@@ -999,7 +1069,7 @@ mod tests {
     fn commit_index_never_goes_backwards() {
         let mut r = raft_with_log(&[1, 1, 1]);
         r.volatile.commit_index = Index(2);
-        r.step(2, append_msg(2, 1, 3, 1, vec![], 1));
+        r.step(2, append_from_msg(2, 1, 3, 1, vec![], 1));
         assert_eq!(r.volatile.commit_index, Index(2));
     }
 
@@ -1008,7 +1078,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.start_election();
         r.outbox.clear();
-        r.step(2, append_msg(2, 1, 0, 0, vec![], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![], 0));
         assert_eq!(r.volatile.role, Role::Follower);
         assert_eq!(r.persistent.hard_state.current_term, Term(1));
         assert_eq!(r.persistent.hard_state.voted_for, Some(1));
@@ -1021,7 +1091,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.persistent.hard_state.current_term = Term(1);
         r.persistent.hard_state.voted_for = Some(3);
-        r.step(2, append_msg(2, 2, 0, 0, vec![], 0));
+        r.step(2, append_from_msg(2, 2, 0, 0, vec![], 0));
         assert_eq!(r.persistent.hard_state.current_term, Term(2));
         assert_eq!(r.persistent.hard_state.voted_for, None);
         assert_eq!(r.volatile.leader_id, Some(2));
@@ -1127,6 +1197,43 @@ mod tests {
     }
 
     #[test]
+    fn advance_with_nothing_to_save_changes_nothing() {
+        let mut r = Raft::new(config(1)).unwrap();
+        let rd = r.ready();
+        r.advance(&rd);
+        assert_eq!(r.persistent.log.unstable_from(), Index(1));
+    }
+
+    #[test]
+    fn advancing_the_same_ready_twice_does_not_apply_past_commit_index() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        let rd = r.ready();
+        r.advance(&rd);
+
+        r.step(2, append_from_msg(2, 1, 2, 1, vec![], 2));
+        let rd = r.ready();
+        r.advance(&rd);
+        r.advance(&rd);
+        assert!(r.volatile.last_applied <= r.volatile.commit_index);
+    }
+
+    #[test]
+    fn advance_never_moves_last_applied_past_commit_index() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        let rd = r.ready();
+        r.advance(&rd);
+
+        r.step(2, append_from_msg(2, 1, 2, 1, vec![], 2));
+        let rd = r.ready();
+        for _ in 0..3 {
+            r.advance(&rd);
+            assert_eq!(r.volatile.last_applied, r.volatile.commit_index);
+        }
+    }
+
+    #[test]
     fn granting_a_vote_is_reported_for_saving_before_the_reply() {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(2, request_vote(1, 2, 0, 0));
@@ -1146,7 +1253,7 @@ mod tests {
     #[test]
     fn received_entries_are_reported_once_then_cleared_by_advance() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
 
         let rd = r.ready();
         assert_eq!(rd.entries_from, Index(1));
@@ -1164,11 +1271,11 @@ mod tests {
     #[test]
     fn only_entries_added_after_advance_are_reported() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
         let rd = r.ready();
         r.advance(&rd);
 
-        r.step(2, append_msg(2, 1, 2, 1, vec![entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 2, 1, vec![entry(1)], 0));
         let rd = r.ready();
         assert_eq!(rd.entries_from, Index(3));
         assert_eq!(rd.entries, vec![entry(1)]);
@@ -1180,7 +1287,7 @@ mod tests {
         let rd = r.ready();
         r.advance(&rd);
 
-        r.step(2, append_msg(2, 2, 1, 1, vec![entry(2), entry(2)], 0));
+        r.step(2, append_from_msg(2, 2, 1, 1, vec![entry(2), entry(2)], 0));
         let rd = r.ready();
         assert_eq!(rd.entries_from, Index(2));
         assert_eq!(rd.entries, vec![entry(2), entry(2)]);
@@ -1189,7 +1296,7 @@ mod tests {
     #[test]
     fn duplicate_append_entries_reports_no_new_entries() {
         let mut r = Raft::new(config(1)).unwrap();
-        let msg = append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0);
+        let msg = append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0);
         r.step(2, msg.clone());
         let rd = r.ready();
         r.advance(&rd);
@@ -1207,7 +1314,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(
             2,
-            append_msg(2, 2, 0, 0, vec![entry(1), entry(1), entry(2)], 2),
+            append_from_msg(2, 2, 0, 0, vec![entry(1), entry(1), entry(2)], 2),
         );
         let rd = r.ready();
         assert_eq!(rd.committed_entries, vec![entry(1), entry(1)]);
@@ -1216,7 +1323,7 @@ mod tests {
     #[test]
     fn committed_entries_repeat_until_advance() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 2, 0, 0, vec![entry(1), entry(2)], 2));
+        r.step(2, append_from_msg(2, 2, 0, 0, vec![entry(1), entry(2)], 2));
         let first = r.ready();
         let second = r.ready();
         assert_eq!(first.committed_entries, second.committed_entries);
@@ -1228,14 +1335,14 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.step(
             2,
-            append_msg(2, 2, 0, 0, vec![entry(1), entry(1), entry(2)], 2),
+            append_from_msg(2, 2, 0, 0, vec![entry(1), entry(1), entry(2)], 2),
         );
         let rd = r.ready();
         r.advance(&rd);
         assert_eq!(r.volatile.last_applied, Index(2));
         assert!(r.ready().committed_entries.is_empty());
 
-        r.step(2, append_msg(2, 2, 3, 2, vec![], 3));
+        r.step(2, append_from_msg(2, 2, 3, 2, vec![], 3));
         let rd = r.ready();
         assert_eq!(rd.committed_entries, vec![entry(2)]);
         r.advance(&rd);
@@ -1245,14 +1352,14 @@ mod tests {
     #[test]
     fn nothing_is_applied_when_nothing_is_committed() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1)], 0));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1)], 0));
         assert!(r.ready().committed_entries.is_empty());
     }
 
     #[test]
     fn applied_progress_is_separate_from_saved_progress() {
         let mut r = Raft::new(config(1)).unwrap();
-        r.step(2, append_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 1));
+        r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 1));
         let rd = r.ready();
         r.advance(&rd);
         assert_eq!(r.volatile.last_applied, Index(1));

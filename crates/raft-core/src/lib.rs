@@ -10,5 +10,6 @@ pub use config::{Config, ConfigError};
 pub use log::Log;
 pub use message::{Envelope, Message};
 pub use raft::Raft;
+pub use ready::Ready;
 pub use state::{HardState, PersistentState, Role, VolatileState};
 pub use types::{Command, Entry, Index, NodeId, Term};

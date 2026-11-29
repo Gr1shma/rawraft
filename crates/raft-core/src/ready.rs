@@ -1,6 +1,6 @@
 use crate::{Entry, Envelope, HardState, Index};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Ready {
     pub hard_state: Option<HardState>,
     pub entries_from: Index,

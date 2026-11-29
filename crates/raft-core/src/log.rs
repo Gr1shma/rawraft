@@ -25,7 +25,7 @@ impl Log {
     }
 
     pub fn mark_stable(&mut self, up_to: Index) {
-        self.unstable_from = up_to.next();
+        self.unstable_from = up_to.min(self.last_log_index()).next();
     }
 
     pub fn last_log_index(&self) -> Index {
@@ -235,6 +235,14 @@ mod tests {
         let mut log = log_with(&[1, 1, 2]);
         log.mark_stable(Index(3));
         assert_eq!(log.unstable_from(), Index(4));
+    }
+
+    #[test]
+    fn mark_stable_past_the_end_is_clamped() {
+        let mut log = log_with(&[1, 1, 2]);
+        log.mark_stable(Index(9));
+        assert_eq!(log.unstable_from(), Index(4));
+        assert!(log.unstable_from() <= log.last_log_index().next());
     }
 
     #[test]
