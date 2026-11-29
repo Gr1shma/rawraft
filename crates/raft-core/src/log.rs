@@ -1,13 +1,31 @@
 use crate::{Entry, Index, Term};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Log {
     entries: Vec<Entry>,
+    unstable_from: Index,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Log::new()
+    }
 }
 
 impl Log {
     pub fn new() -> Self {
-        Log::default()
+        Log {
+            entries: Vec::new(),
+            unstable_from: Index(1),
+        }
+    }
+
+    pub fn unstable_from(&self) -> Index {
+        self.unstable_from
+    }
+
+    pub fn mark_stable(&mut self, up_to: Index) {
+        self.unstable_from = up_to.next();
     }
 
     pub fn last_log_index(&self) -> Index {
@@ -39,7 +57,9 @@ impl Log {
 
     pub fn append(&mut self, entry: Entry) -> Index {
         self.entries.push(entry);
-        self.last_log_index()
+        let index = self.last_log_index();
+        self.unstable_from = self.unstable_from.min(index);
+        index
     }
 
     pub fn append_entries(&mut self, prev_log_index: Index, entries: Vec<Entry>) {
@@ -60,6 +80,7 @@ impl Log {
 
     pub fn truncate_from(&mut self, index: Index) {
         debug_assert!(index.0 > 0, "Index(0) is not a real entry");
+        self.unstable_from = self.unstable_from.min(index);
         let keep = index.0.saturating_sub(1) as usize;
         self.entries.truncate(keep);
     }
@@ -194,5 +215,77 @@ mod tests {
         let mut log = log_with(&[1, 1, 1, 1]);
         log.append_entries(Index(1), vec![entry(2)]);
         assert_eq!(terms(&log), vec![1, 2]);
+    }
+
+    // unstable_from
+
+    #[test]
+    fn new_log_is_unstable_from_index_one() {
+        assert_eq!(Log::new().unstable_from(), Index(1));
+    }
+
+    #[test]
+    fn append_on_unsaved_log_keeps_unstable_from_at_one() {
+        let log = log_with(&[1, 1, 2]);
+        assert_eq!(log.unstable_from(), Index(1));
+    }
+
+    #[test]
+    fn mark_stable_moves_unstable_from_past_saved_entries() {
+        let mut log = log_with(&[1, 1, 2]);
+        log.mark_stable(Index(3));
+        assert_eq!(log.unstable_from(), Index(4));
+    }
+
+    #[test]
+    fn append_after_mark_stable_leaves_unstable_from_at_first_new_entry() {
+        let mut log = log_with(&[1, 1]);
+        log.mark_stable(Index(2));
+        assert_eq!(log.append(entry(2)), Index(3));
+        assert_eq!(log.unstable_from(), Index(3));
+        assert_eq!(log.entries_from(log.unstable_from()), &[entry(2)]);
+    }
+
+    #[test]
+    fn truncating_saved_entries_lowers_unstable_from() {
+        let mut log = log_with(&[1, 1, 1, 1]);
+        log.mark_stable(Index(4));
+        log.truncate_from(Index(3));
+        assert_eq!(log.unstable_from(), Index(3));
+    }
+
+    #[test]
+    fn truncate_past_end_does_not_lower_unstable_from() {
+        let mut log = log_with(&[1, 1]);
+        log.mark_stable(Index(2));
+        log.truncate_from(Index(3));
+        assert_eq!(log.unstable_from(), Index(3));
+    }
+
+    #[test]
+    fn append_entries_extending_the_log_marks_only_new_entries_unstable() {
+        let mut log = log_with(&[1, 1]);
+        log.mark_stable(Index(2));
+        log.append_entries(Index(2), vec![entry(1), entry(1)]);
+        assert_eq!(log.unstable_from(), Index(3));
+        assert_eq!(log.entries_from(log.unstable_from()), &[entry(1), entry(1)]);
+    }
+
+    #[test]
+    fn append_entries_duplicate_leaves_unstable_from_alone() {
+        let mut log = log_with(&[1, 1, 1]);
+        log.mark_stable(Index(3));
+        log.append_entries(Index(0), vec![entry(1), entry(1)]);
+        assert_eq!(log.unstable_from(), Index(4));
+    }
+
+    #[test]
+    fn append_entries_conflict_lowers_unstable_from_to_the_conflict() {
+        let mut log = log_with(&[1, 1, 1]);
+        log.mark_stable(Index(3));
+        log.append_entries(Index(1), vec![entry(2), entry(2)]);
+        assert_eq!(terms(&log), vec![1, 2, 2]);
+        assert_eq!(log.unstable_from(), Index(2));
+        assert_eq!(log.entries_from(log.unstable_from()), &[entry(2), entry(2)]);
     }
 }
