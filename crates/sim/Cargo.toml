@@ -5,3 +5,6 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+raft-core = { path = "../raft-core" }
