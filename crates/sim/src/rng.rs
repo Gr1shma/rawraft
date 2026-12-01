@@ -19,6 +19,11 @@ impl Rng {
     pub fn fork(&mut self) -> Rng {
         Rng::new(self.next_u64())
     }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        assert!(n > 0, "below(0) has no valid result");
+        self.next_u64() % n
+    }
 }
 
 #[cfg(test)]
@@ -75,5 +80,48 @@ mod tests {
             let mut c2 = m2.fork();
             assert_eq!(take(&mut c1, 20), take(&mut c2, 20));
         }
+    }
+
+    #[test]
+    fn below_stays_in_range() {
+        let mut rng = Rng::new(5);
+        for n in [1, 2, 3, 10, 100] {
+            for _ in 0..1000 {
+                assert!(rng.below(n) < n);
+            }
+        }
+    }
+
+    #[test]
+    fn below_one_is_always_zero() {
+        let mut rng = Rng::new(5);
+        for _ in 0..100 {
+            assert_eq!(rng.below(1), 0);
+        }
+    }
+
+    #[test]
+    fn below_is_reproducible() {
+        let mut a = Rng::new(42);
+        let mut b = Rng::new(42);
+        for _ in 0..100 {
+            assert_eq!(a.below(7), b.below(7));
+        }
+    }
+
+    #[test]
+    fn below_reaches_every_value() {
+        let mut rng = Rng::new(3);
+        let mut seen = [false; 5];
+        for _ in 0..1000 {
+            seen[rng.below(5) as usize] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    #[should_panic]
+    fn below_zero_panics() {
+        Rng::new(1).below(0);
     }
 }

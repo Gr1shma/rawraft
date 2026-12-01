@@ -5,7 +5,7 @@ A small key-value store in Rust with Raft written from scratch, plus a server an
 ## Roadmap
 
 - [x] Workspace and KV engine
-- [ ] Leader election
+- [x] Leader election
 - [ ] Deterministic simulator
 - [ ] Log replication and commit
 - [ ] Persistence and restart
