@@ -4,13 +4,33 @@ A small key-value store in Rust with Raft written from scratch, plus a server an
 
 ## Roadmap
 
-- [x] Workspace and KV engine
+### Foundation
+- [x] Workspace, CI and git hooks
+- [x] Key-value store engine
+
+### Raft core
 - [x] Leader election
-- [ ] Deterministic simulator
-- [ ] Log replication and commit
-- [ ] Persistence and restart
-- [ ] Server and CLI client
-- [ ] 3-node demo
+- [x] Follower log replication
+- [ ] Leader log replication
+- [ ] Commit rule
+
+### Deterministic simulator
+- [x] Seeded RNG, cluster and election safety check
+- [ ] Faulty network
+- [ ] Log and commit safety checks
+- [ ] Replicated key-value state check
+
+### Persistence
+- [ ] Saving term, vote and log to disk
+- [ ] Restart recovery
+
+### Server and client
+- [ ] Single-node server
+- [ ] Multi-node networking
+- [ ] CLI client
+
+### Demo
+- [ ] 3-node failover demo
 
 ## Development
 
