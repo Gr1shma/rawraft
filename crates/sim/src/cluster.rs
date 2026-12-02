@@ -1,19 +1,23 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{collections::BTreeMap, mem::take};
 
-use raft_core::{Config, Envelope, NodeId, Raft, Role, Term};
+use raft_core::{Config, NodeId, Raft, Role, Term};
 
-use crate::{ElectionSafety, rng::Rng};
+use crate::{ElectionSafety, Faults, Network, rng::Rng};
 
 #[derive(Debug)]
 pub struct Cluster {
     nodes: BTreeMap<NodeId, Raft>,
-    in_flight: VecDeque<Envelope>,
+    network: Network,
     checker: ElectionSafety,
     seed: u64,
 }
 
 impl Cluster {
     pub fn new(size: usize, seed: u64) -> Self {
+        Self::with_faults(size, seed, Faults::default())
+    }
+
+    pub fn with_faults(size: usize, seed: u64, faults: Faults) -> Self {
         assert!(size > 0, "cluster needs at least one node");
         let mut rng = Rng::new(seed);
         let ids: Vec<NodeId> = (1..=size as u64).collect();
@@ -35,7 +39,7 @@ impl Cluster {
 
         Self {
             nodes,
-            in_flight: VecDeque::new(),
+            network: Network::new(rng, faults),
             checker: ElectionSafety::default(),
             seed,
         }
@@ -63,11 +67,14 @@ impl Cluster {
     fn flush(&mut self, id: NodeId) {
         let node = self.nodes.get_mut(&id).expect("flush: unknown node");
         let mut rd = node.ready();
-        self.in_flight.extend(std::mem::take(&mut rd.messages));
+        for envelope in take(&mut rd.messages) {
+            self.network.send(envelope);
+        }
         node.advance(&rd);
     }
 
     pub fn tick_all(&mut self) {
+        self.network.tick();
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
             self.nodes.get_mut(&id).expect("tick: unknown node").tick();
@@ -77,7 +84,7 @@ impl Cluster {
     }
 
     pub fn deliver_next(&mut self) -> bool {
-        let Some(envelope) = self.in_flight.pop_front() else {
+        let Some(envelope) = self.network.next_due() else {
             return false;
         };
         let to = envelope.to;
@@ -88,5 +95,21 @@ impl Cluster {
         self.flush(to);
         self.check_safety();
         true
+    }
+
+    pub fn partition(&mut self, a: &[NodeId], b: &[NodeId]) {
+        self.network.partition(a, b);
+    }
+
+    pub fn heal(&mut self) {
+        self.network.heal();
+    }
+
+    pub fn stats(&self) {
+        self.network.stats();
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.network.pending_len()
     }
 }
