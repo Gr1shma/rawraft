@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, mem::take};
 
 use raft_core::{Config, NodeId, Raft, Role, Term};
 
-use crate::{ElectionSafety, Faults, Network, rng::Rng};
+use crate::{ElectionSafety, Faults, Network, Stats, rng::Rng};
 
 #[derive(Debug)]
 pub struct Cluster {
@@ -105,8 +105,8 @@ impl Cluster {
         self.network.heal();
     }
 
-    pub fn stats(&self) {
-        self.network.stats();
+    pub fn stats(&self) -> &Stats {
+        self.network.stats()
     }
 
     pub fn pending_len(&self) -> usize {
