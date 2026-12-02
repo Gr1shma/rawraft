@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    Config, ConfigError, Envelope, HardState, Index, Message, NodeId, PersistentState, Role, Term,
-    VolatileState,
+    Command, Config, ConfigError, Entry, Envelope, HardState, Index, Message, NodeId,
+    PersistentState, Role, Term, VolatileState,
     message::{AppendEntriesArgs, AppendEntriesResults, RequestVoteArgs, RequestVoteResults},
     ready::Ready,
 };
@@ -17,6 +17,11 @@ pub struct Raft {
     election_timeout: u64,
     tick_elapsed: u64,
     outbox: Vec<Envelope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotLeader {
+    pub leader_id: Option<NodeId>,
 }
 
 impl Raft {
@@ -328,6 +333,24 @@ impl Raft {
                 match_index,
             }),
         });
+    }
+
+    pub fn propose(&mut self, data: Vec<u8>) -> Result<Index, NotLeader> {
+        if !matches!(self.role(), Role::Leader { .. }) {
+            return Err(NotLeader {
+                leader_id: self.volatile.leader_id,
+            });
+        }
+
+        let index = self.persistent.log.append(Entry {
+            term: self.current_term(),
+            command: Command::Data(data),
+        });
+
+        for peer in self.config.peers.clone() {
+            self.send_append_entries(peer);
+        }
+        Ok(index)
     }
 }
 
@@ -1364,5 +1387,89 @@ mod tests {
         r.advance(&rd);
         assert_eq!(r.volatile.last_applied, Index(1));
         assert_eq!(r.persistent.log.unstable_from(), Index(3));
+    }
+
+    // propose
+
+    #[test]
+    fn follower_propose_is_rejected_with_leader_hint() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.volatile.leader_id = Some(2);
+        assert_eq!(r.propose(vec![1]), Err(NotLeader { leader_id: Some(2) }));
+        assert_eq!(r.persistent.log.last_log_index(), Index(0));
+        assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn candidate_propose_is_rejected() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.start_election();
+        r.outbox.clear();
+        assert_eq!(r.propose(vec![1]), Err(NotLeader { leader_id: None }));
+        assert_eq!(r.persistent.log.last_log_index(), Index(0));
+        assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn leader_propose_appends_and_returns_increasing_indexes() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+
+        assert_eq!(r.propose(vec![7]), Ok(Index(1)));
+        assert_eq!(r.propose(vec![8]), Ok(Index(2)));
+        assert_eq!(
+            r.persistent.log.entry_at(Index(1)),
+            Some(&Entry {
+                term: Term(1),
+                command: Command::Data(vec![7]),
+            })
+        );
+        assert_eq!(
+            r.persistent.log.entry_at(Index(2)),
+            Some(&Entry {
+                term: Term(1),
+                command: Command::Data(vec![8]),
+            })
+        );
+    }
+
+    #[test]
+    fn leader_propose_sends_one_append_entries_per_peer() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        r.outbox.clear();
+
+        r.propose(vec![9]).unwrap();
+
+        let e = Entry {
+            term: Term(1),
+            command: Command::Data(vec![9]),
+        };
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![e]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    #[test]
+    fn second_propose_resends_both_entries_until_a_follower_acknowledges() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        r.propose(vec![1]).unwrap();
+        r.outbox.clear();
+
+        r.propose(vec![2]).unwrap();
+
+        let e1 = Entry {
+            term: Term(1),
+            command: Command::Data(vec![1]),
+        };
+        let e2 = Entry {
+            term: Term(1),
+            command: Command::Data(vec![2]),
+        };
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![e1, e2]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 }
