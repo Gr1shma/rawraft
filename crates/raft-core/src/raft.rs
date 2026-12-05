@@ -176,6 +176,7 @@ impl Raft {
             term: self.current_term(),
             command: Command::Noop,
         });
+        self.advance_commit_index();
         self.volatile.leader_id = Some(self.config.id);
         self.tick_elapsed = 0;
         self.broadcast_heartbeat();
@@ -371,6 +372,26 @@ impl Raft {
         if retry {
             self.send_append_entries(from);
         }
+
+        if results.success {
+            self.advance_commit_index();
+        }
+    }
+
+    fn advance_commit_index(&mut self) {
+        let Role::Leader { match_index, .. } = &self.volatile.role else {
+            return;
+        };
+        let mut numbers: Vec<Index> = match_index.values().copied().collect();
+        numbers.push(self.persistent.log.last_log_index());
+        numbers.sort_unstable_by(|a, b| b.cmp(a));
+
+        let n = numbers[self.majority() - 1];
+        if n > self.volatile.commit_index
+            && self.persistent.log.term_at(n) == Some(self.current_term())
+        {
+            self.volatile.commit_index = n;
+        }
     }
 
     pub fn propose(&mut self, data: Vec<u8>) -> Result<Index, NotLeader> {
@@ -384,6 +405,7 @@ impl Raft {
             term: self.current_term(),
             command: Command::Data(data),
         });
+        self.advance_commit_index();
 
         for peer in self.config.peers.clone() {
             self.send_append_entries(peer);
@@ -1669,5 +1691,121 @@ mod tests {
         };
         let msg = leader_heartbeat_msg(1, 0, 0, vec![noop(1), e1, e2]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    // commit rule
+
+    #[test]
+    fn single_node_commits_its_noop_on_election() {
+        let cfg = Config {
+            peers: vec![],
+            ..config(1)
+        };
+        let mut r = Raft::new(cfg).unwrap();
+        r.start_election();
+        assert_eq!(r.volatile.commit_index, Index(1));
+    }
+
+    #[test]
+    fn single_node_commits_each_proposal_immediately() {
+        let cfg = Config {
+            peers: vec![],
+            ..config(1)
+        };
+        let mut r = Raft::new(cfg).unwrap();
+        r.start_election();
+        assert_eq!(r.propose(vec![1]), Ok(Index(2)));
+        assert_eq!(r.volatile.commit_index, Index(2));
+        assert_eq!(r.propose(vec![2]), Ok(Index(3)));
+        assert_eq!(r.volatile.commit_index, Index(3));
+    }
+
+    #[test]
+    fn three_nodes_commit_only_after_a_follower_acknowledges() {
+        let mut r = leader();
+        assert_eq!(r.volatile.commit_index, Index(0));
+        r.step(2, append_results(1, true, 1));
+        assert_eq!(r.volatile.commit_index, Index(1));
+    }
+
+    #[test]
+    fn commit_index_is_the_highest_index_a_majority_holds() {
+        let mut r = leader();
+        for i in 0..4 {
+            r.propose(vec![i]).unwrap();
+        }
+        assert_eq!(r.persistent.log.last_log_index(), Index(5));
+        assert_eq!(r.volatile.commit_index, Index(0));
+
+        r.step(2, append_results(1, true, 3));
+        assert_eq!(r.volatile.commit_index, Index(3));
+    }
+
+    #[test]
+    fn five_nodes_need_two_followers_before_committing() {
+        let mut r = Raft::new(five_node_config()).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        r.propose(vec![1]).unwrap();
+        r.propose(vec![2]).unwrap();
+
+        r.step(2, append_results(1, true, 3));
+        assert_eq!(r.volatile.commit_index, Index(0));
+
+        r.step(3, append_results(1, true, 3));
+        assert_eq!(r.volatile.commit_index, Index(3));
+    }
+
+    #[test]
+    fn old_term_entries_are_not_committed_by_counting_copies() {
+        let mut r = raft_with_log(&[1, 1]);
+        r.persistent.hard_state.current_term = Term(2);
+        r.become_leader();
+        assert_eq!(r.persistent.log.last_log_index(), Index(3));
+
+        r.step(2, append_results(2, true, 2));
+        assert_eq!(r.volatile.commit_index, Index(0));
+    }
+
+    #[test]
+    fn committing_a_current_term_entry_commits_the_older_ones_too() {
+        let mut r = raft_with_log(&[1, 1]);
+        r.persistent.hard_state.current_term = Term(2);
+        r.become_leader();
+
+        r.step(2, append_results(2, true, 2));
+        assert_eq!(r.volatile.commit_index, Index(0));
+
+        r.step(2, append_results(2, true, 3));
+        assert_eq!(r.volatile.commit_index, Index(3));
+    }
+
+    #[test]
+    fn leader_commit_index_never_goes_backwards() {
+        let mut r = leader();
+        r.propose(vec![1]).unwrap();
+        r.step(2, append_results(1, true, 2));
+        assert_eq!(r.volatile.commit_index, Index(2));
+
+        r.step(2, append_results(1, true, 1));
+        r.step(3, append_results(1, true, 1));
+        assert_eq!(r.volatile.commit_index, Index(2));
+    }
+
+    #[test]
+    fn heartbeats_carry_the_new_commit_index_to_followers() {
+        let mut r = leader();
+        r.step(2, append_results(1, true, 1));
+        r.outbox.clear();
+
+        r.broadcast_heartbeat();
+
+        assert_eq!(r.outbox.len(), 2);
+        for e in &r.outbox {
+            let Message::AppendEntries(args) = &e.message else {
+                panic!("expected AppendEntries");
+            };
+            assert_eq!(args.leader_commit, Index(1));
+        }
     }
 }
