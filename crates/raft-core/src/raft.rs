@@ -190,7 +190,7 @@ impl Raft {
             Message::RequestVote(args) => self.handle_request_vote(from, args),
             Message::RequestVoteResults(results) => self.handle_vote_results(from, results),
             Message::AppendEntries(args) => self.handle_append_entries(from, args),
-            Message::AppendEntriesResults(_) => {}
+            Message::AppendEntriesResults(results) => self.handle_append_results(from, results),
         }
     }
 
@@ -339,6 +339,40 @@ impl Raft {
         });
     }
 
+    fn handle_append_results(&mut self, from: NodeId, results: AppendEntriesResults) {
+        if results.term != self.current_term() {
+            return;
+        }
+
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = &mut self.volatile.role
+        else {
+            return;
+        };
+
+        let (Some(next), Some(matched)) = (next_index.get_mut(&from), match_index.get_mut(&from))
+        else {
+            return;
+        };
+
+        let retry = if results.success {
+            *matched = (*matched).max(results.match_index);
+            *next = matched.next();
+            false
+        } else if *next > matched.next() {
+            *next = Index(next.0 - 1);
+            true
+        } else {
+            false
+        };
+
+        if retry {
+            self.send_append_entries(from);
+        }
+    }
+
     pub fn propose(&mut self, data: Vec<u8>) -> Result<Index, NotLeader> {
         if !matches!(self.role(), Role::Leader { .. }) {
             return Err(NotLeader {
@@ -401,6 +435,37 @@ mod tests {
             r.persistent.log.append(entry(t));
         }
         r
+    }
+
+    fn leader() -> Raft {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        r.outbox.clear();
+        r
+    }
+
+    fn progress(r: &Raft, peer: NodeId) -> (Index, Index) {
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = r.role()
+        else {
+            panic!("expected leader");
+        };
+        (next_index[&peer], match_index[&peer])
+    }
+
+    fn set_progress(r: &mut Raft, peer: NodeId, next: u64, matched: u64) {
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = &mut r.volatile.role
+        else {
+            panic!("expected leader");
+        };
+        next_index.insert(peer, Index(next));
+        match_index.insert(peer, Index(matched));
     }
 
     // Heartbeat sent by node 1 (the leader under test).
@@ -1174,6 +1239,106 @@ mod tests {
             }]
         );
         assert_eq!(follower.persistent.log.last_log_index(), Index(1));
+    }
+
+    // AppendEntries results
+
+    #[test]
+    fn success_sets_match_and_next_for_that_follower_only() {
+        let mut r = leader();
+        r.step(2, append_results(1, true, 1));
+        assert_eq!(progress(&r, 2), (Index(2), Index(1)));
+        assert_eq!(progress(&r, 3), (Index(1), Index(0)));
+        assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn duplicate_success_changes_nothing() {
+        let mut r = leader();
+        r.step(2, append_results(1, true, 1));
+        r.step(2, append_results(1, true, 1));
+        assert_eq!(progress(&r, 2), (Index(2), Index(1)));
+    }
+
+    #[test]
+    fn older_success_never_lowers_match_index() {
+        let mut r = leader();
+        r.propose(vec![1]).unwrap();
+        r.step(2, append_results(1, true, 2));
+        r.step(2, append_results(1, true, 1));
+        assert_eq!(progress(&r, 2), (Index(3), Index(2)));
+    }
+
+    #[test]
+    fn failure_lowers_next_index_and_resends_from_there() {
+        let mut r = leader();
+        r.propose(vec![1]).unwrap();
+        r.outbox.clear();
+        set_progress(&mut r, 2, 3, 0);
+
+        r.step(2, append_results(1, false, 0));
+
+        assert_eq!(progress(&r, 2), (Index(2), Index(0)));
+        let msg = leader_heartbeat_msg(1, 1, 1, vec![entry(1)]);
+        assert_eq!(r.outbox, vec![envelope(2, msg)]);
+    }
+
+    #[test]
+    fn repeated_failures_walk_back_to_the_start_and_stop() {
+        let mut r = leader();
+        r.propose(vec![1]).unwrap();
+        set_progress(&mut r, 2, 3, 0);
+
+        r.step(2, append_results(1, false, 0));
+        r.step(2, append_results(1, false, 0));
+        assert_eq!(progress(&r, 2).0, Index(1));
+
+        r.outbox.clear();
+        r.step(2, append_results(1, false, 0));
+        assert_eq!(progress(&r, 2).0, Index(1));
+        assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn failure_never_lowers_next_below_match_plus_one() {
+        let mut r = leader();
+        set_progress(&mut r, 2, 2, 1);
+        r.step(2, append_results(1, false, 0));
+        assert_eq!(progress(&r, 2), (Index(2), Index(1)));
+        assert!(r.outbox.is_empty());
+    }
+
+    #[test]
+    fn reply_with_an_older_term_is_ignored() {
+        let mut r = leader();
+        r.persistent.hard_state.current_term = Term(2);
+        r.step(2, append_results(1, true, 1));
+        assert_eq!(progress(&r, 2), (Index(1), Index(0)));
+    }
+
+    #[test]
+    fn reply_with_a_higher_term_makes_the_leader_step_down() {
+        let mut r = leader();
+        r.step(2, append_results(5, false, 0));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert_eq!(r.current_term(), Term(5));
+    }
+
+    #[test]
+    fn reply_from_an_unknown_node_is_ignored() {
+        let mut r = leader();
+        r.step(9, append_results(1, true, 1));
+        assert_eq!(progress(&r, 2), (Index(1), Index(0)));
+        assert_eq!(progress(&r, 3), (Index(1), Index(0)));
+    }
+
+    #[test]
+    fn non_leader_ignores_replies() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.step(2, append_results(1, true, 3));
+        assert_eq!(r.volatile.role, Role::Follower);
+        assert!(r.outbox.is_empty());
     }
 
     // ready() and advance()
