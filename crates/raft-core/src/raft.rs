@@ -172,6 +172,10 @@ impl Raft {
             next_index,
             match_index,
         };
+        self.persistent.log.append(Entry {
+            term: self.current_term(),
+            command: Command::Noop,
+        });
         self.volatile.leader_id = Some(self.config.id);
         self.tick_elapsed = 0;
         self.broadcast_heartbeat();
@@ -381,6 +385,13 @@ mod tests {
         Entry {
             term: Term(term),
             command: Command::Data(vec![term as u8]),
+        }
+    }
+
+    fn noop(term: u64) -> Entry {
+        Entry {
+            term: Term(term),
+            command: Command::Noop,
         }
     }
 
@@ -675,21 +686,7 @@ mod tests {
         let mut r = Raft::new(config(1)).unwrap();
         r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
-        let Role::Leader {
-            next_index,
-            match_index,
-        } = &r.volatile.role
-        else {
-            panic!("expected leader");
-        };
-        for &peer in &r.config.peers {
-            assert_eq!(match_index.get(&peer), Some(&Index(0)));
-            assert_eq!(
-                next_index.get(&peer),
-                Some(&Index(r.persistent.log.last_log_index().0 + 1))
-            );
-        }
-        let msg = leader_heartbeat_msg(1, 0, 0, vec![]);
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![noop(1)]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
@@ -698,21 +695,7 @@ mod tests {
         let mut r = raft_with_log(&[1, 1, 2]);
         r.persistent.hard_state.current_term = Term(2);
         r.become_leader();
-        let Role::Leader {
-            next_index,
-            match_index,
-        } = &r.volatile.role
-        else {
-            panic!("expected leader");
-        };
-        for &peer in &r.config.peers {
-            assert_eq!(match_index.get(&peer), Some(&Index(0)));
-            assert_eq!(
-                next_index.get(&peer),
-                Some(&Index(r.persistent.log.last_log_index().0 + 1))
-            );
-        }
-        let msg = leader_heartbeat_msg(2, 3, 2, vec![]);
+        let msg = leader_heartbeat_msg(2, 3, 2, vec![noop(2)]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
@@ -732,10 +715,49 @@ mod tests {
         assert_eq!(
             r.outbox,
             vec![
-                envelope(2, leader_heartbeat_msg(2, 1, 1, vec![entry(1), entry(2)])),
-                envelope(3, leader_heartbeat_msg(2, 3, 2, vec![])),
+                envelope(
+                    2,
+                    leader_heartbeat_msg(2, 1, 1, vec![entry(1), entry(2), noop(2)])
+                ),
+                envelope(3, leader_heartbeat_msg(2, 3, 2, vec![noop(2)])),
             ]
         );
+    }
+
+    #[test]
+    fn become_leader_appends_noop_in_current_term() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        assert_eq!(r.persistent.log.last_log_index(), Index(1));
+        assert_eq!(r.persistent.log.entry_at(Index(1)), Some(&noop(1)));
+    }
+
+    #[test]
+    fn become_leader_noop_is_sent_with_first_heartbeat() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.persistent.hard_state.current_term = Term(3);
+        r.become_leader();
+        let msg = leader_heartbeat_msg(3, 3, 2, vec![noop(3)]);
+        assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
+    }
+
+    #[test]
+    fn become_leader_next_index_is_set_before_the_noop() {
+        let mut r = raft_with_log(&[1, 1, 2]);
+        r.persistent.hard_state.current_term = Term(3);
+        r.become_leader();
+        let Role::Leader {
+            next_index,
+            match_index,
+        } = r.role()
+        else {
+            panic!("expected leader");
+        };
+        assert_eq!(next_index.get(&2), Some(&Index(4)));
+        assert_eq!(next_index.get(&3), Some(&Index(4)));
+        assert_eq!(match_index.get(&2), Some(&Index(0)));
+        assert_eq!(match_index.get(&3), Some(&Index(0)));
     }
 
     #[test]
@@ -915,7 +937,7 @@ mod tests {
         r.step(2, vote_results(1, true));
         assert!(matches!(r.volatile.role, Role::Leader { .. }));
         assert_eq!(r.volatile.leader_id, Some(1));
-        let msg = leader_heartbeat_msg(1, 0, 0, vec![]);
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![noop(1)]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
@@ -1148,9 +1170,10 @@ mod tests {
             vec![Envelope {
                 from: 2,
                 to: 1,
-                message: append_results(1, true, 0),
+                message: append_results(1, true, 1),
             }]
         );
+        assert_eq!(follower.persistent.log.last_log_index(), Index(1));
     }
 
     // ready() and advance()
@@ -1269,6 +1292,16 @@ mod tests {
             })
         );
         assert_eq!(rd.messages, vec![envelope(2, vote_results(1, true))]);
+    }
+
+    #[test]
+    fn noop_is_reported_for_saving() {
+        let mut r = Raft::new(config(1)).unwrap();
+        r.persistent.hard_state.current_term = Term(1);
+        r.become_leader();
+        let rd = r.ready();
+        assert_eq!(rd.entries_from, Index(1));
+        assert_eq!(rd.entries, vec![noop(1)]);
     }
 
     // log entries
@@ -1416,17 +1449,17 @@ mod tests {
         r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
 
-        assert_eq!(r.propose(vec![7]), Ok(Index(1)));
-        assert_eq!(r.propose(vec![8]), Ok(Index(2)));
+        assert_eq!(r.propose(vec![7]), Ok(Index(2)));
+        assert_eq!(r.propose(vec![8]), Ok(Index(3)));
         assert_eq!(
-            r.persistent.log.entry_at(Index(1)),
+            r.persistent.log.entry_at(Index(2)),
             Some(&Entry {
                 term: Term(1),
                 command: Command::Data(vec![7]),
             })
         );
         assert_eq!(
-            r.persistent.log.entry_at(Index(2)),
+            r.persistent.log.entry_at(Index(3)),
             Some(&Entry {
                 term: Term(1),
                 command: Command::Data(vec![8]),
@@ -1447,12 +1480,12 @@ mod tests {
             term: Term(1),
             command: Command::Data(vec![9]),
         };
-        let msg = leader_heartbeat_msg(1, 0, 0, vec![e]);
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![noop(1), e]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 
     #[test]
-    fn second_propose_resends_both_entries_until_a_follower_acknowledges() {
+    fn second_propose_resends_every_entry_until_a_follower_acknowledges() {
         let mut r = Raft::new(config(1)).unwrap();
         r.persistent.hard_state.current_term = Term(1);
         r.become_leader();
@@ -1469,7 +1502,7 @@ mod tests {
             term: Term(1),
             command: Command::Data(vec![2]),
         };
-        let msg = leader_heartbeat_msg(1, 0, 0, vec![e1, e2]);
+        let msg = leader_heartbeat_msg(1, 0, 0, vec![noop(1), e1, e2]);
         assert_eq!(r.outbox, vec![envelope(2, msg.clone()), envelope(3, msg)]);
     }
 }
