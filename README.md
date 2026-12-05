@@ -11,8 +11,8 @@ A small key-value store in Rust with Raft written from scratch, plus a server an
 ### Raft core
 - [x] Leader election
 - [x] Follower log replication
-- [ ] Leader log replication
-- [ ] Commit rule
+- [x] Leader log replication
+- [x] Commit rule
 
 ### Deterministic simulator
 - [x] Seeded RNG, cluster and election safety check
