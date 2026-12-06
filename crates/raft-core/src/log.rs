@@ -109,41 +109,37 @@ mod tests {
     }
 
     fn terms(log: &Log) -> Vec<u64> {
-        log.entries.iter().map(|e| e.term.0).collect()
+        entry_terms(&log.entries)
+    }
+
+    fn entry_terms(entries: &[Entry]) -> Vec<u64> {
+        entries.iter().map(|e| e.term.0).collect()
     }
 
     #[test]
-    fn empty_log_values() {
-        let log = Log::new();
-        assert_eq!(log.last_log_index(), Index(0));
-        assert_eq!(log.last_log_term(), Term(0));
-    }
-
-    #[test]
-    fn append_returns_increasing_indexes() {
+    fn empty_log_has_zero_index_and_term_and_append_increases_them() {
         let mut log = Log::new();
-        assert_eq!(log.append(entry(1)), Index(1));
-        assert_eq!(log.append(entry(1)), Index(2));
-        assert_eq!(log.append(entry(2)), Index(3));
-        assert_eq!(log.last_log_index(), Index(3));
-        assert_eq!(log.last_log_term(), Term(2));
+        assert_eq!(log.last_log_index(), Index(0), "empty log index");
+        assert_eq!(log.last_log_term(), Term(0), "empty log term");
+
+        assert_eq!(log.append(entry(1)), Index(1), "first append");
+        assert_eq!(log.append(entry(1)), Index(2), "second append");
+        assert_eq!(log.append(entry(2)), Index(3), "third append");
+        assert_eq!(log.last_log_index(), Index(3), "index after appends");
+        assert_eq!(log.last_log_term(), Term(2), "term after appends");
     }
 
     #[test]
-    fn entry_at_is_one_based() {
+    fn entry_and_term_lookup_is_one_based() {
         let log = log_with(&[1, 2]);
-        assert_eq!(log.entry_at(Index(0)), None);
-        assert_eq!(log.entry_at(Index(1)), Some(&entry(1)));
-        assert_eq!(log.entry_at(Index(2)), Some(&entry(2)));
-        assert_eq!(log.entry_at(Index(3)), None);
-    }
+        assert_eq!(log.entry_at(Index(0)), None, "entry_at zero");
+        assert_eq!(log.entry_at(Index(1)), Some(&entry(1)), "entry_at first");
+        assert_eq!(log.entry_at(Index(2)), Some(&entry(2)), "entry_at second");
+        assert_eq!(log.entry_at(Index(3)), None, "entry_at past the end");
 
-    #[test]
-    fn term_at_zero_matches_and_past_end_is_none() {
-        let log = log_with(&[1, 2]);
-        assert_eq!(log.term_at(Index(0)), Some(Term(0)));
-        assert_eq!(log.term_at(Index(2)), Some(Term(2)));
-        assert_eq!(log.term_at(Index(3)), None);
+        assert_eq!(log.term_at(Index(0)), Some(Term(0)), "term_at zero");
+        assert_eq!(log.term_at(Index(2)), Some(Term(2)), "term_at second");
+        assert_eq!(log.term_at(Index(3)), None, "term_at past the end");
     }
 
     #[test]
@@ -156,95 +152,102 @@ mod tests {
     }
 
     #[test]
-    fn truncate_in_the_middle() {
-        let mut log = log_with(&[1, 1, 2, 2]);
-        log.truncate_from(Index(3));
-        assert_eq!(terms(&log), vec![1, 1]);
+    fn truncate_from_keeps_only_the_entries_before_the_index() {
+        // (name, initial terms, truncate at, want terms)
+        let cases: &[(&str, &[u64], u64, &[u64])] = &[
+            ("in the middle", &[1, 1, 2, 2], 3, &[1, 1]),
+            ("past the end changes nothing", &[1, 1], 3, &[1, 1]),
+            ("at the first index empties the log", &[1, 1], 1, &[]),
+        ];
+
+        for &(name, initial, at, want) in cases {
+            let mut log = log_with(initial);
+            log.truncate_from(Index(at));
+            assert_eq!(terms(&log), want, "case {name}");
+            assert_eq!(
+                log.last_log_index(),
+                Index(want.len() as u64),
+                "case {name}: index"
+            );
+        }
     }
 
     #[test]
-    fn truncate_past_end_changes_nothing() {
-        let mut log = log_with(&[1, 1]);
-        log.truncate_from(Index(3));
-        assert_eq!(terms(&log), vec![1, 1]);
-    }
+    fn append_entries_rewrites_only_the_conflicting_tail() {
+        // (name, initial terms, prev_log_index, appended terms, want terms)
+        type Case<'a> = (&'a str, &'a [u64], u64, &'a [u64], &'a [u64]);
+        let cases: &[Case] = &[
+            ("to an empty log", &[], 0, &[1, 1], &[1, 1]),
+            ("heartbeat changes nothing", &[1, 1], 2, &[], &[1, 1]),
+            (
+                "extends past the existing log",
+                &[1, 1],
+                1,
+                &[1, 1, 1],
+                &[1, 1, 1, 1],
+            ),
+            (
+                "delayed duplicate does not truncate",
+                &[1, 1, 1],
+                0,
+                &[1, 1],
+                &[1, 1, 1],
+            ),
+            (
+                "conflict replaces the tail",
+                &[1, 1, 1],
+                1,
+                &[2, 2],
+                &[1, 2, 2],
+            ),
+            (
+                "conflict shortens a longer log",
+                &[1, 1, 1, 1],
+                1,
+                &[2],
+                &[1, 2],
+            ),
+        ];
 
-    #[test]
-    fn truncate_from_first_empties_log() {
-        let mut log = log_with(&[1, 1]);
-        log.truncate_from(Index(1));
-        assert_eq!(log.last_log_index(), Index(0));
-    }
-
-    #[test]
-    fn append_entries_to_empty_log() {
-        let mut log = Log::new();
-        log.append_entries(Index(0), vec![entry(1), entry(1)]);
-        assert_eq!(terms(&log), vec![1, 1]);
-    }
-
-    #[test]
-    fn append_entries_heartbeat_changes_nothing() {
-        let mut log = log_with(&[1, 1]);
-        log.append_entries(Index(2), vec![]);
-        assert_eq!(terms(&log), vec![1, 1]);
-    }
-
-    #[test]
-    fn append_entries_extends_past_existing() {
-        let mut log = log_with(&[1, 1]);
-        log.append_entries(Index(1), vec![entry(1), entry(1), entry(1)]);
-        assert_eq!(terms(&log), vec![1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn append_entries_duplicate_does_not_truncate() {
-        let mut log = log_with(&[1, 1, 1]);
-        // Delayed duplicate covering only part of the log.
-        log.append_entries(Index(0), vec![entry(1), entry(1)]);
-        assert_eq!(terms(&log), vec![1, 1, 1]);
-    }
-
-    #[test]
-    fn append_entries_conflict_replaces_tail() {
-        let mut log = log_with(&[1, 1, 1]);
-        log.append_entries(Index(1), vec![entry(2), entry(2)]);
-        assert_eq!(terms(&log), vec![1, 2, 2]);
-    }
-
-    #[test]
-    fn append_entries_conflict_shortens_longer_log() {
-        let mut log = log_with(&[1, 1, 1, 1]);
-        log.append_entries(Index(1), vec![entry(2)]);
-        assert_eq!(terms(&log), vec![1, 2]);
+        for &(name, initial, prev, appended, want) in cases {
+            let mut log = log_with(initial);
+            log.append_entries(Index(prev), appended.iter().map(|&t| entry(t)).collect());
+            assert_eq!(terms(&log), want, "case {name}");
+            assert_eq!(
+                log.last_log_term(),
+                want.last().map_or(Term(0), |&t| Term(t)),
+                "case {name}: last term"
+            );
+        }
     }
 
     // unstable_from
 
     #[test]
-    fn new_log_is_unstable_from_index_one() {
-        assert_eq!(Log::new().unstable_from(), Index(1));
-    }
-
-    #[test]
-    fn append_on_unsaved_log_keeps_unstable_from_at_one() {
-        let log = log_with(&[1, 1, 2]);
-        assert_eq!(log.unstable_from(), Index(1));
+    fn unsaved_entries_are_unstable_from_index_one() {
+        assert_eq!(Log::new().unstable_from(), Index(1), "new log");
+        assert_eq!(
+            log_with(&[1, 1, 2]).unstable_from(),
+            Index(1),
+            "appended log"
+        );
     }
 
     #[test]
     fn mark_stable_moves_unstable_from_past_saved_entries() {
-        let mut log = log_with(&[1, 1, 2]);
-        log.mark_stable(Index(3));
-        assert_eq!(log.unstable_from(), Index(4));
-    }
+        // (name, mark stable up to, want unstable_from)
+        let cases: &[(&str, u64, u64)] =
+            &[("within the log", 3, 4), ("past the end is clamped", 9, 4)];
 
-    #[test]
-    fn mark_stable_past_the_end_is_clamped() {
-        let mut log = log_with(&[1, 1, 2]);
-        log.mark_stable(Index(9));
-        assert_eq!(log.unstable_from(), Index(4));
-        assert!(log.unstable_from() <= log.last_log_index().next());
+        for &(name, up_to, want) in cases {
+            let mut log = log_with(&[1, 1, 2]);
+            log.mark_stable(Index(up_to));
+            assert_eq!(log.unstable_from(), Index(want), "case {name}");
+            assert!(
+                log.unstable_from() <= log.last_log_index().next(),
+                "case {name}: never past the end"
+            );
+        }
     }
 
     #[test]
@@ -266,45 +269,82 @@ mod tests {
     }
 
     #[test]
-    fn truncating_saved_entries_lowers_unstable_from() {
-        let mut log = log_with(&[1, 1, 1, 1]);
-        log.mark_stable(Index(4));
-        log.truncate_from(Index(3));
-        assert_eq!(log.unstable_from(), Index(3));
+    fn truncating_lowers_unstable_from_to_the_truncation() {
+        // (name, initial terms, mark stable up to, truncate at, want unstable_from)
+        let cases: &[(&str, &[u64], u64, u64, u64)] = &[
+            ("truncating saved entries", &[1, 1, 1, 1], 4, 3, 3),
+            ("truncating past the end changes nothing", &[1, 1], 2, 3, 3),
+        ];
+
+        for &(name, initial, up_to, at, want) in cases {
+            let mut log = log_with(initial);
+            log.mark_stable(Index(up_to));
+            log.truncate_from(Index(at));
+            assert_eq!(log.unstable_from(), Index(want), "case {name}");
+        }
     }
 
     #[test]
-    fn truncate_past_end_does_not_lower_unstable_from() {
-        let mut log = log_with(&[1, 1]);
-        log.mark_stable(Index(2));
-        log.truncate_from(Index(3));
-        assert_eq!(log.unstable_from(), Index(3));
-    }
+    fn append_entries_leaves_unstable_from_at_the_first_unsaved_entry() {
+        // (name, initial terms, mark stable up to, prev_log_index, appended terms,
+        //  want unstable_from, want terms, want entries from unstable_from)
+        type Case<'a> = (
+            &'a str,
+            &'a [u64],
+            u64,
+            u64,
+            &'a [u64],
+            u64,
+            &'a [u64],
+            &'a [u64],
+        );
+        let cases: &[Case] = &[
+            (
+                "extending marks only new entries unstable",
+                &[1, 1],
+                2,
+                2,
+                &[1, 1],
+                3,
+                &[1, 1, 1, 1],
+                &[1, 1],
+            ),
+            (
+                "delayed duplicate leaves it alone",
+                &[1, 1, 1],
+                3,
+                0,
+                &[1, 1],
+                4,
+                &[1, 1, 1],
+                &[],
+            ),
+            (
+                "conflict lowers it to the conflict",
+                &[1, 1, 1],
+                3,
+                1,
+                &[2, 2],
+                2,
+                &[1, 2, 2],
+                &[2, 2],
+            ),
+        ];
 
-    #[test]
-    fn append_entries_extending_the_log_marks_only_new_entries_unstable() {
-        let mut log = log_with(&[1, 1]);
-        log.mark_stable(Index(2));
-        log.append_entries(Index(2), vec![entry(1), entry(1)]);
-        assert_eq!(log.unstable_from(), Index(3));
-        assert_eq!(log.entries_from(log.unstable_from()), &[entry(1), entry(1)]);
-    }
+        for &(name, initial, up_to, prev, appended, want_unstable, want_terms, want_pending) in
+            cases
+        {
+            let mut log = log_with(initial);
+            log.mark_stable(Index(up_to));
+            log.append_entries(Index(prev), appended.iter().map(|&t| entry(t)).collect());
 
-    #[test]
-    fn append_entries_duplicate_leaves_unstable_from_alone() {
-        let mut log = log_with(&[1, 1, 1]);
-        log.mark_stable(Index(3));
-        log.append_entries(Index(0), vec![entry(1), entry(1)]);
-        assert_eq!(log.unstable_from(), Index(4));
-    }
-
-    #[test]
-    fn append_entries_conflict_lowers_unstable_from_to_the_conflict() {
-        let mut log = log_with(&[1, 1, 1]);
-        log.mark_stable(Index(3));
-        log.append_entries(Index(1), vec![entry(2), entry(2)]);
-        assert_eq!(terms(&log), vec![1, 2, 2]);
-        assert_eq!(log.unstable_from(), Index(2));
-        assert_eq!(log.entries_from(log.unstable_from()), &[entry(2), entry(2)]);
+            assert_eq!(log.unstable_from(), Index(want_unstable), "case {name}");
+            assert_eq!(terms(&log), want_terms, "case {name}: terms");
+            assert_eq!(
+                entry_terms(log.entries_from(log.unstable_from())),
+                want_pending,
+                "case {name}: unsaved entries"
+            );
+        }
     }
 }

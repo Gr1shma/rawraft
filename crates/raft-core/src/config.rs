@@ -68,81 +68,80 @@ mod tests {
     }
 
     #[test]
-    fn valid_config_is_ok() {
-        assert_eq!(valid().validate(), Ok(()));
-    }
+    fn validate_accepts_and_rejects_the_documented_configs() {
+        // (name, config, expected result)
+        let cases: Vec<(&str, Config, Result<(), ConfigError>)> = vec![
+            ("valid config is ok", valid(), Ok(())),
+            (
+                "single node with no peers is ok",
+                Config {
+                    peers: vec![],
+                    ..valid()
+                },
+                Ok(()),
+            ),
+            (
+                "zero min_election_tick fails",
+                Config {
+                    min_election_tick: 0,
+                    ..valid()
+                },
+                Err(ConfigError::ZeroTick),
+            ),
+            (
+                "zero heartbeat_tick fails",
+                Config {
+                    heartbeat_tick: 0,
+                    ..valid()
+                },
+                Err(ConfigError::ZeroTick),
+            ),
+            (
+                "min equal to max fails",
+                Config {
+                    min_election_tick: 10,
+                    max_election_tick: 10,
+                    ..valid()
+                },
+                Err(ConfigError::ElectionRange),
+            ),
+            (
+                "min greater than max fails",
+                Config {
+                    min_election_tick: 20,
+                    max_election_tick: 10,
+                    ..valid()
+                },
+                Err(ConfigError::ElectionRange),
+            ),
+            (
+                "heartbeat equal to min election fails",
+                Config {
+                    heartbeat_tick: 10,
+                    ..valid()
+                },
+                Err(ConfigError::HeartbeatTooLong),
+            ),
+            (
+                "own id in peers fails",
+                Config {
+                    peers: vec![2, 1, 3],
+                    ..valid()
+                },
+                Err(ConfigError::SelfInPeers),
+            ),
+            (
+                "duplicate peer fails",
+                Config {
+                    peers: vec![2, 3, 2],
+                    ..valid()
+                },
+                Err(ConfigError::DuplicatePeer),
+            ),
+        ];
 
-    #[test]
-    fn single_node_with_no_peers_is_ok() {
-        let c = Config {
-            peers: vec![],
-            ..valid()
-        };
-        assert_eq!(c.validate(), Ok(()));
-    }
-
-    #[test]
-    fn zero_min_election_tick_fails() {
-        let c = Config {
-            min_election_tick: 0,
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::ZeroTick));
-    }
-
-    #[test]
-    fn zero_heartbeat_tick_fails() {
-        let c = Config {
-            heartbeat_tick: 0,
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::ZeroTick));
-    }
-
-    #[test]
-    fn min_equal_to_max_fails() {
-        let c = Config {
-            min_election_tick: 10,
-            max_election_tick: 10,
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::ElectionRange));
-    }
-
-    #[test]
-    fn min_greater_than_max_fails() {
-        let c = Config {
-            min_election_tick: 20,
-            max_election_tick: 10,
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::ElectionRange));
-    }
-
-    #[test]
-    fn heartbeat_equal_to_min_election_fails() {
-        let c = Config {
-            heartbeat_tick: 10,
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::HeartbeatTooLong));
-    }
-
-    #[test]
-    fn own_id_in_peers_fails() {
-        let c = Config {
-            peers: vec![2, 1, 3],
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::SelfInPeers));
-    }
-
-    #[test]
-    fn duplicate_peer_fails() {
-        let c = Config {
-            peers: vec![2, 3, 2],
-            ..valid()
-        };
-        assert_eq!(c.validate(), Err(ConfigError::DuplicatePeer));
+        for (name, config, want) in cases {
+            assert_eq!(config.validate(), want, "case {name}");
+        }
     }
 }

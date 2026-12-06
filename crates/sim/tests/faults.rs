@@ -36,41 +36,85 @@ fn everything() -> Faults {
 }
 
 #[test]
-fn elections_survive_delay() {
-    for seed in 0..50 {
-        let mut cluster = Cluster::with_faults(3, seed, delay_only());
-        until_leader(&mut cluster, seed);
-        run(&mut cluster, seed, 100);
+fn elections_survive_each_fault_mode() {
+    struct Case {
+        name: &'static str,
+        size: usize,
+        seeds: u64,
+        rounds: usize,
+        faults: Faults,
+        wait_for_leader: bool,
+        want_dropped: bool,
+        want_duplicated: bool,
     }
-}
 
-#[test]
-fn elections_survive_message_loss() {
-    for seed in 0..50 {
-        let mut cluster = Cluster::with_faults(3, seed, lossy());
-        until_leader(&mut cluster, seed);
-        run(&mut cluster, seed, 100);
-        assert!(cluster.stats().dropped > 0, "seed {seed}");
-    }
-}
+    let cases: &[Case] = &[
+        Case {
+            name: "delay",
+            size: 3,
+            seeds: 50,
+            rounds: 100,
+            faults: delay_only(),
+            wait_for_leader: true,
+            want_dropped: false,
+            want_duplicated: false,
+        },
+        Case {
+            name: "message loss",
+            size: 3,
+            seeds: 50,
+            rounds: 100,
+            faults: lossy(),
+            wait_for_leader: true,
+            want_dropped: true,
+            want_duplicated: false,
+        },
+        Case {
+            name: "duplicate messages",
+            size: 3,
+            seeds: 50,
+            rounds: 100,
+            faults: duplicating(),
+            wait_for_leader: true,
+            want_dropped: false,
+            want_duplicated: true,
+        },
+        Case {
+            name: "all faults, five nodes",
+            size: 5,
+            seeds: 100,
+            rounds: 300,
+            faults: everything(),
+            wait_for_leader: false,
+            want_dropped: true,
+            want_duplicated: true,
+        },
+    ];
 
-#[test]
-fn elections_survive_duplicate_messages() {
-    for seed in 0..50 {
-        let mut cluster = Cluster::with_faults(3, seed, duplicating());
-        until_leader(&mut cluster, seed);
-        run(&mut cluster, seed, 100);
-        assert!(cluster.stats().duplicated > 0, "seed {seed}");
-    }
-}
+    for case in cases {
+        for seed in 0..case.seeds {
+            let mut cluster = Cluster::with_faults(case.size, seed, case.faults.clone());
+            if case.wait_for_leader {
+                until_leader(&mut cluster, seed);
+            }
+            run(&mut cluster, seed, case.rounds);
 
-#[test]
-fn five_nodes_survive_all_faults_together() {
-    for seed in 0..100 {
-        let mut cluster = Cluster::with_faults(5, seed, everything());
-        run(&mut cluster, seed, 300);
-        let stats = cluster.stats();
-        assert!(stats.dropped > 0 && stats.duplicated > 0, "seed {seed}");
+            let stats = cluster.stats();
+            if case.want_dropped {
+                assert!(
+                    stats.dropped > 0,
+                    "case {}: seed {seed} dropped nothing",
+                    case.name
+                );
+            }
+            if case.want_duplicated {
+                assert!(
+                    stats.duplicated > 0,
+                    "case {}: seed {seed} duplicated nothing",
+                    case.name
+                );
+            }
+        }
     }
 }
 
@@ -107,19 +151,18 @@ fn partitioned_leader_is_replaced_and_cluster_recovers() {
 }
 
 #[test]
-fn same_seed_with_faults_gives_identical_runs() {
+fn seeds_determine_the_fault_patterns() {
+    // The same seed with faults gives identical runs.
     let mut a = Cluster::with_faults(3, 42, everything());
     let mut b = Cluster::with_faults(3, 42, everything());
     for i in 0..200 {
         round(&mut a, 42);
         round(&mut b, 42);
-        assert_eq!(a.leaders(), b.leaders(), "round {i}");
-        assert_eq!(a.stats(), b.stats(), "round {i}");
+        assert_eq!(a.leaders(), b.leaders(), "same seed, round {i}: leaders");
+        assert_eq!(a.stats(), b.stats(), "same seed, round {i}: stats");
     }
-}
 
-#[test]
-fn different_seeds_give_different_fault_patterns() {
+    // Different seeds give different fault patterns.
     let all: Vec<_> = (0..20)
         .map(|seed| {
             let mut cluster = Cluster::with_faults(3, seed, everything());
@@ -127,7 +170,7 @@ fn different_seeds_give_different_fault_patterns() {
             cluster.stats().clone()
         })
         .collect();
-    assert!(all.iter().any(|s| s != &all[0]));
+    assert!(all.iter().any(|s| s != &all[0]), "different seeds diverge");
 }
 
 #[test]

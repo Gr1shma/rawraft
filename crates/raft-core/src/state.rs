@@ -75,41 +75,53 @@ mod tests {
     }
 
     #[test]
-    fn acknowledge_never_lowers_match_index() {
-        let mut p = Progress::new(Index(10));
-        p.acknowledge(Index(6), Index(10));
-        assert_eq!(p.match_index, Index(6));
-        p.acknowledge(Index(4), Index(10));
-        assert_eq!(p.match_index, Index(6));
+    fn acknowledge_keeps_the_highest_clamped_match_index() {
+        // (name, last_log_index, reports applied in order, want match, want next)
+        type Case<'a> = (&'a str, u64, &'a [(u64, u64)], u64, u64);
+        let cases: &[Case] = &[
+            ("in order", 10, &[(6, 10)], 6, 7),
+            (
+                "out of order never lowers match",
+                10,
+                &[(6, 10), (4, 10)],
+                6,
+                7,
+            ),
+            (
+                "reported above last_log_index is clamped",
+                3,
+                &[(99, 3)],
+                3,
+                4,
+            ),
+        ];
+
+        for &(name, last, reports, want_match, want_next) in cases {
+            let mut p = Progress::new(Index(last));
+            for &(reported, last_log_index) in reports {
+                p.acknowledge(Index(reported), Index(last_log_index));
+            }
+            assert_eq!(p.match_index, Index(want_match), "case {name}: match");
+            assert_eq!(p.next_index, Index(want_next), "case {name}: next");
+        }
     }
 
     #[test]
-    fn acknowledge_clamps_a_reported_index_above_last_log_index() {
-        let mut p = Progress::new(Index(3));
-        p.acknowledge(Index(99), Index(3));
-        assert_eq!(p.match_index, Index(3));
-        assert_eq!(p.next_index, Index(4));
-    }
+    fn reject_steps_next_index_back_only_above_match_plus_one() {
+        // (name, next_index, match_index, want stepped, want next)
+        let cases: &[(&str, u64, u64, bool, u64)] = &[
+            ("next is above match + 1", 5, 2, true, 4),
+            ("next is match + 1", 3, 2, false, 3),
+        ];
 
-    #[test]
-    fn reject_steps_next_index_back_when_next_is_above_match_plus_one() {
-        let mut p = Progress {
-            next_index: Index(5),
-            match_index: Index(2),
-        };
-        assert!(p.reject());
-        assert_eq!(p.next_index, Index(4));
-        assert_eq!(p.match_index, Index(2));
-    }
-
-    #[test]
-    fn reject_does_nothing_when_next_is_match_plus_one() {
-        let mut p = Progress {
-            next_index: Index(3),
-            match_index: Index(2),
-        };
-        assert!(!p.reject());
-        assert_eq!(p.next_index, Index(3));
-        assert_eq!(p.match_index, Index(2));
+        for &(name, next, matched, want_rejected, want_next) in cases {
+            let mut p = Progress {
+                next_index: Index(next),
+                match_index: Index(matched),
+            };
+            assert_eq!(p.reject(), want_rejected, "case {name}: reject");
+            assert_eq!(p.next_index, Index(want_next), "case {name}: next");
+            assert_eq!(p.match_index, Index(matched), "case {name}: match");
+        }
     }
 }

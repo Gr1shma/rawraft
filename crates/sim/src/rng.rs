@@ -41,10 +41,16 @@ mod tests {
     }
 
     #[test]
-    fn same_seed_gives_same_sequence() {
+    fn same_seed_gives_the_same_sequence() {
         let mut a = Rng::new(42);
         let mut b = Rng::new(42);
-        assert_eq!(take(&mut a, 100), take(&mut b, 100));
+        assert_eq!(take(&mut a, 100), take(&mut b, 100), "next_u64");
+
+        let mut a = Rng::new(42);
+        let mut b = Rng::new(42);
+        for draw in 0..100 {
+            assert_eq!(a.below(7), b.below(7), "below, draw {draw}");
+        }
     }
 
     #[test]
@@ -55,11 +61,19 @@ mod tests {
     }
 
     #[test]
-    fn forks_of_one_master_differ_from_each_other() {
+    fn forks_depend_only_on_the_master_seed_and_fork_order() {
         let mut master = Rng::new(7);
         let mut a = master.fork();
         let mut b = master.fork();
-        assert_ne!(take(&mut a, 20), take(&mut b, 20));
+        assert_ne!(take(&mut a, 20), take(&mut b, 20), "forks differ");
+
+        let mut m1 = Rng::new(99);
+        let mut m2 = Rng::new(99);
+        for fork in 0..4 {
+            let mut c1 = m1.fork();
+            let mut c2 = m2.fork();
+            assert_eq!(take(&mut c1, 20), take(&mut c2, 20), "fork {fork}");
+        }
     }
 
     #[test]
@@ -72,51 +86,24 @@ mod tests {
     }
 
     #[test]
-    fn same_master_seed_and_fork_order_give_identical_children() {
-        let mut m1 = Rng::new(99);
-        let mut m2 = Rng::new(99);
-        for _ in 0..4 {
-            let mut c1 = m1.fork();
-            let mut c2 = m2.fork();
-            assert_eq!(take(&mut c1, 20), take(&mut c2, 20));
-        }
-    }
-
-    #[test]
-    fn below_stays_in_range() {
+    fn below_stays_in_range_and_reaches_every_value() {
         let mut rng = Rng::new(5);
         for n in [1, 2, 3, 10, 100] {
             for _ in 0..1000 {
-                assert!(rng.below(n) < n);
+                assert!(rng.below(n) < n, "below({n}) out of range");
             }
         }
-    }
 
-    #[test]
-    fn below_one_is_always_zero() {
-        let mut rng = Rng::new(5);
         for _ in 0..100 {
-            assert_eq!(rng.below(1), 0);
+            assert_eq!(rng.below(1), 0, "below(1) is always zero");
         }
-    }
 
-    #[test]
-    fn below_is_reproducible() {
-        let mut a = Rng::new(42);
-        let mut b = Rng::new(42);
-        for _ in 0..100 {
-            assert_eq!(a.below(7), b.below(7));
-        }
-    }
-
-    #[test]
-    fn below_reaches_every_value() {
         let mut rng = Rng::new(3);
         let mut seen = [false; 5];
         for _ in 0..1000 {
             seen[rng.below(5) as usize] = true;
         }
-        assert!(seen.iter().all(|&s| s));
+        assert!(seen.iter().all(|&s| s), "below(5) reaches every value");
     }
 
     #[test]

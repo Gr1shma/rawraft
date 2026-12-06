@@ -54,45 +54,54 @@ mod tests {
     }
 
     #[test]
-    fn get_missing_returns_none() {
-        let mut e = MemEngine::default();
-        assert_eq!(e.apply(get("a")), Response::Value(None));
-    }
+    fn apply_returns_the_documented_response_for_each_command() {
+        assert_eq!(
+            MemEngine::new(),
+            MemEngine::default(),
+            "new engine is empty"
+        );
 
-    #[test]
-    fn new_is_an_empty_engine() {
-        assert_eq!(MemEngine::new(), MemEngine::default());
-    }
+        // (name, commands in order, expected responses)
+        type Case = (&'static str, Vec<Command>, Vec<Response>);
+        let cases: &[Case] = &[
+            ("get missing", vec![get("a")], vec![Response::Value(None)]),
+            (
+                "set then get",
+                vec![set("a", "1"), get("a")],
+                vec![Response::Stored, value("1")],
+            ),
+            (
+                "set overwrites",
+                vec![set("a", "1"), set("a", "2"), get("a")],
+                vec![Response::Stored, Response::Stored, value("2")],
+            ),
+            (
+                "empty value is not missing",
+                vec![set("a", ""), get("a")],
+                vec![Response::Stored, value("")],
+            ),
+            (
+                "delete reports existence",
+                vec![set("a", "1"), delete("a"), delete("a"), get("a")],
+                vec![
+                    Response::Stored,
+                    Response::Deleted { existed: true },
+                    Response::Deleted { existed: false },
+                    Response::Value(None),
+                ],
+            ),
+        ];
 
-    #[test]
-    fn set_then_get() {
-        let mut e = MemEngine::default();
-        assert_eq!(e.apply(set("a", "1")), Response::Stored);
-        assert_eq!(e.apply(get("a")), value("1"));
-    }
-
-    #[test]
-    fn set_overwrites() {
-        let mut e = MemEngine::default();
-        e.apply(set("a", "1"));
-        e.apply(set("a", "2"));
-        assert_eq!(e.apply(get("a")), value("2"));
-    }
-
-    #[test]
-    fn empty_value_is_not_missing() {
-        let mut e = MemEngine::default();
-        e.apply(set("a", ""));
-        assert_eq!(e.apply(get("a")), value(""));
-    }
-
-    #[test]
-    fn delete_reports_existence() {
-        let mut e = MemEngine::default();
-        e.apply(set("a", "1"));
-        assert_eq!(e.apply(delete("a")), Response::Deleted { existed: true });
-        assert_eq!(e.apply(delete("a")), Response::Deleted { existed: false });
-        assert_eq!(e.apply(get("a")), Response::Value(None));
+        for (name, commands, want) in cases {
+            let mut e = MemEngine::default();
+            for (i, command) in commands.iter().enumerate() {
+                assert_eq!(
+                    e.apply(command.clone()),
+                    want[i],
+                    "case {name}: command {i}"
+                );
+            }
+        }
     }
 
     #[test]

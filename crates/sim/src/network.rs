@@ -169,17 +169,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_faults_deliver_immediately_in_send_order() {
+    fn delivery_honours_delay_and_send_order() {
         let mut n = net(Faults::default(), 1);
         n.send(env(1, 2));
         n.send(env(1, 3));
-        assert_eq!(n.next_due().unwrap().to, 2);
-        assert_eq!(n.next_due().unwrap().to, 3);
-        assert!(n.next_due().is_none());
-    }
+        assert_eq!(
+            n.next_due().unwrap().to,
+            2,
+            "no faults: first in send order"
+        );
+        assert_eq!(n.next_due().unwrap().to, 3, "no faults: second");
+        assert!(n.next_due().is_none(), "no faults: nothing left");
 
-    #[test]
-    fn delay_holds_a_message_until_it_is_due() {
         let faults = Faults {
             min_delay: 3,
             max_delay: 3,
@@ -187,57 +188,59 @@ mod tests {
         };
         let mut n = net(faults, 1);
         n.send(env(1, 2));
-        assert!(n.next_due().is_none());
+        assert!(n.next_due().is_none(), "delay: not due yet");
         n.tick();
         n.tick();
-        assert!(n.next_due().is_none());
+        assert!(n.next_due().is_none(), "delay: still not due");
         n.tick();
-        assert!(n.next_due().is_some());
+        assert!(n.next_due().is_some(), "delay: due on the third tick");
     }
 
     #[test]
-    fn drop_all_delivers_nothing() {
-        let faults = Faults {
+    fn extreme_drop_and_duplicate_rates() {
+        let drop_all = Faults {
             drop_percent: 100,
             ..Faults::default()
         };
-        let mut n = net(faults, 1);
+        let mut n = net(drop_all, 1);
         for _ in 0..10 {
             n.send(env(1, 2));
         }
-        assert!(n.next_due().is_none());
-        assert_eq!(n.stats().dropped, 10);
-        assert_eq!(n.stats().sent, 10);
-    }
+        assert!(n.next_due().is_none(), "drop all: nothing delivered");
+        assert_eq!(n.stats().dropped, 10, "drop all: dropped");
+        assert_eq!(n.stats().sent, 10, "drop all: sent");
 
-    #[test]
-    fn duplicate_all_delivers_every_message_twice() {
-        let faults = Faults {
+        let duplicate_all = Faults {
             duplicate_percent: 100,
             ..Faults::default()
         };
-        let mut n = net(faults, 1);
+        let mut n = net(duplicate_all, 1);
         for _ in 0..5 {
             n.send(env(1, 2));
         }
-        assert_eq!(drain(&mut n, 1).len(), 10);
-        assert_eq!(n.stats().duplicated, 5);
+        assert_eq!(drain(&mut n, 1).len(), 10, "duplicate all: deliveries");
+        assert_eq!(n.stats().duplicated, 5, "duplicate all: duplicated");
     }
 
     #[test]
-    fn partition_blocks_both_directions_only_across_groups() {
+    fn partition_blocks_both_directions_until_healed() {
         let mut n = net(Faults::default(), 1);
         n.partition(&[1], &[2, 3]);
         n.send(env(1, 2));
         n.send(env(3, 1));
         n.send(env(2, 3));
-        assert_eq!(n.stats().blocked, 2);
-        assert_eq!(n.next_due().unwrap().to, 3);
-        assert!(n.next_due().is_none());
-    }
+        assert_eq!(n.stats().blocked, 2, "crossing messages are blocked");
+        assert_eq!(
+            n.next_due().unwrap().to,
+            3,
+            "same-group message is delivered"
+        );
+        assert!(n.next_due().is_none(), "nothing else is delivered");
 
-    #[test]
-    fn partition_also_blocks_messages_already_in_flight() {
+        n.heal();
+        n.send(env(1, 2));
+        assert!(n.next_due().is_some(), "after heal: delivered");
+
         let faults = Faults {
             min_delay: 3,
             max_delay: 3,
@@ -246,17 +249,8 @@ mod tests {
         let mut n = net(faults, 1);
         n.send(env(1, 2));
         n.partition(&[1], &[2]);
-        assert!(drain(&mut n, 5).is_empty());
-        assert_eq!(n.stats().blocked, 1);
-    }
-
-    #[test]
-    fn heal_lets_messages_through_again() {
-        let mut n = net(Faults::default(), 1);
-        n.partition(&[1], &[2]);
-        n.heal();
-        n.send(env(1, 2));
-        assert!(n.next_due().is_some());
+        assert!(drain(&mut n, 5).is_empty(), "already in flight: blocked");
+        assert_eq!(n.stats().blocked, 1, "already in flight: blocked count");
     }
 
     #[test]

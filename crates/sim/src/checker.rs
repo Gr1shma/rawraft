@@ -34,14 +34,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_leader_reported_twice_is_ok() {
-        let mut c = ElectionSafety::default();
-        assert_eq!(c.observe(Term(1), 1), Ok(()));
-        assert_eq!(c.observe(Term(1), 1), Ok(()));
+    fn consistent_reports_are_ok() {
+        // (name, observations in order)
+        let cases: &[(&str, &[(u64, NodeId)])] = &[
+            ("the same leader reported twice", &[(1, 1), (1, 1)]),
+            ("different leaders in different terms", &[(1, 1), (2, 2)]),
+            ("the first report for a term", &[(5, 3)]),
+        ];
+
+        for &(name, observations) in cases {
+            let mut c = ElectionSafety::default();
+            for &(term, leader) in observations {
+                assert_eq!(c.observe(Term(term), leader), Ok(()), "case {name}");
+            }
+        }
     }
 
     #[test]
-    fn two_leaders_in_one_term_is_a_violation() {
+    fn a_second_leader_in_a_term_is_a_violation_against_the_first() {
         let mut c = ElectionSafety::default();
         c.observe(Term(1), 1).unwrap();
         assert_eq!(
@@ -50,27 +60,11 @@ mod tests {
                 term: Term(1),
                 first: 1,
                 second: 2
-            })
+            }),
+            "second leader"
         );
-    }
 
-    #[test]
-    fn different_leaders_in_different_terms_are_ok() {
-        let mut c = ElectionSafety::default();
-        assert_eq!(c.observe(Term(1), 1), Ok(()));
-        assert_eq!(c.observe(Term(2), 2), Ok(()));
-    }
-
-    #[test]
-    fn first_report_for_a_term_is_accepted() {
-        let mut c = ElectionSafety::default();
-        assert_eq!(c.observe(Term(5), 3), Ok(()));
-    }
-
-    #[test]
-    fn violation_does_not_overwrite_the_first_leader() {
-        let mut c = ElectionSafety::default();
-        c.observe(Term(1), 1).unwrap();
+        // The violation does not overwrite the first leader.
         let _ = c.observe(Term(1), 2);
         assert_eq!(
             c.observe(Term(1), 3),
@@ -78,7 +72,8 @@ mod tests {
                 term: Term(1),
                 first: 1,
                 second: 3
-            })
+            }),
+            "first leader is kept"
         );
     }
 }
