@@ -17,7 +17,7 @@ A small key-value store in Rust with Raft written from scratch, plus a server an
 ### Deterministic simulator
 - [x] Seeded RNG, cluster and election safety check
 - [x] Faulty network
-- [ ] Log and commit safety checks
+- [x] Log and commit safety checks
 - [ ] Replicated key-value state check
 
 ### Persistence
