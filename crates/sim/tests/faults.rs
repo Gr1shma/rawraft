@@ -1,35 +1,8 @@
-use raft_core::{NodeId, Term};
+mod common;
+
+use common::{round, run, until_leader};
+use raft_core::NodeId;
 use sim::{Faults, cluster::Cluster};
-
-const MAX_ROUNDS: usize = 500;
-const MAX_DELIVERIES: usize = 10_000;
-
-fn run(cluster: &mut Cluster, seed: u64, n: usize) {
-    for _ in 0..n {
-        cluster.tick_all();
-        let mut count = 0;
-        while cluster.deliver_next() {
-            count += 1;
-            if count > MAX_DELIVERIES {
-                panic!("message storm, seed {seed}");
-            }
-        }
-    }
-}
-
-fn round(cluster: &mut Cluster, seed: u64) {
-    run(cluster, seed, 1);
-}
-
-fn until_leader(cluster: &mut Cluster, seed: u64) -> (NodeId, Term) {
-    for _ in 0..MAX_ROUNDS {
-        round(cluster, seed);
-        if let Some(&leader) = cluster.leaders().first() {
-            return leader;
-        }
-    }
-    panic!("no leader after {MAX_ROUNDS} rounds, seed {seed}");
-}
 
 fn delay_only() -> Faults {
     Faults {
@@ -155,4 +128,20 @@ fn different_seeds_give_different_fault_patterns() {
         })
         .collect();
     assert!(all.iter().any(|s| s != &all[0]));
+}
+
+#[test]
+fn message_accounting_holds_in_a_cluster() {
+    for seed in 0..30 {
+        let mut cluster = Cluster::with_faults(3, seed, everything());
+        run(&mut cluster, seed, 200);
+
+        let stats = cluster.stats();
+        assert!(stats.dropped > 0, "seed {seed}");
+        assert_eq!(
+            stats.sent + stats.duplicated,
+            stats.delivered + stats.dropped + stats.blocked + cluster.pending_len() as u64,
+            "seed {seed}"
+        );
+    }
 }

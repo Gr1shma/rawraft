@@ -60,6 +60,11 @@ mod tests {
     }
 
     #[test]
+    fn new_is_an_empty_engine() {
+        assert_eq!(MemEngine::new(), MemEngine::default());
+    }
+
+    #[test]
     fn set_then_get() {
         let mut e = MemEngine::default();
         assert_eq!(e.apply(set("a", "1")), Response::Stored);

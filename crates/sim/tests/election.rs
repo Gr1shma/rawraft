@@ -1,20 +1,10 @@
+mod common;
+
+use common::{MAX_ROUNDS, round};
 use raft_core::{NodeId, Term};
 use sim::cluster::Cluster;
 
-const MAX_ROUNDS: usize = 500;
-const MAX_DELIVERIES: usize = 10_000;
-
-fn round(cluster: &mut Cluster, seed: u64) {
-    cluster.tick_all();
-    let mut count = 0;
-    while cluster.deliver_next() {
-        count += 1;
-        if count > MAX_DELIVERIES {
-            panic!("message storm, seed {seed}");
-        }
-    }
-}
-
+// Like common::until_leader, but requires the cluster to settle on exactly one leader.
 fn elect(cluster: &mut Cluster, seed: u64) -> (NodeId, Term) {
     for _ in 0..MAX_ROUNDS {
         round(cluster, seed);
@@ -41,6 +31,18 @@ fn three_nodes_elect_exactly_one_leader() {
 fn five_nodes_elect_exactly_one_leader() {
     for seed in 0..20 {
         let mut cluster = Cluster::new(5, seed);
+        let leader = elect(&mut cluster, seed);
+        for _ in 0..100 {
+            round(&mut cluster, seed);
+            assert_eq!(cluster.leaders(), vec![leader], "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn four_nodes_elect_exactly_one_leader() {
+    for seed in 0..20 {
+        let mut cluster = Cluster::new(4, seed);
         let leader = elect(&mut cluster, seed);
         for _ in 0..100 {
             round(&mut cluster, seed);
