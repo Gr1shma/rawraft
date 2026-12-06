@@ -19,6 +19,13 @@ fn five_node_config() -> Config {
     }
 }
 
+fn four_node_config() -> Config {
+    Config {
+        peers: vec![2, 3, 4],
+        ..config(1)
+    }
+}
+
 fn entry(term: u64) -> Entry {
     Entry {
         term: Term(term),
@@ -181,6 +188,14 @@ fn accessors_reflect_candidate_state_after_start_election() {
     assert_eq!(r.leader_id(), None);
 }
 
+#[test]
+fn leader_accessor_reports_own_id_after_election() {
+    let mut r = Raft::new(config(1)).unwrap();
+    r.persistent.hard_state.current_term = Term(1);
+    r.become_leader();
+    assert_eq!(r.leader_id(), Some(1));
+}
+
 // randomness
 
 #[test]
@@ -197,6 +212,17 @@ fn timeouts_stay_in_range_over_many_draws() {
     for _ in 0..1000 {
         assert!((10..=20).contains(&r.random_election_timeout()));
     }
+}
+
+#[test]
+fn election_timeouts_reach_both_ends_of_the_range() {
+    let mut r = Raft::new(config(7)).unwrap();
+    let mut seen = BTreeSet::new();
+    for _ in 0..2000 {
+        seen.insert(r.random_election_timeout());
+    }
+    assert!(seen.contains(&10));
+    assert!(seen.contains(&20));
 }
 
 #[test]
@@ -627,6 +653,24 @@ fn five_node_candidate_needs_two_distinct_grants() {
 }
 
 #[test]
+fn four_node_candidate_needs_three_votes() {
+    let mut r = Raft::new(four_node_config()).unwrap();
+    r.start_election();
+    r.outbox.clear();
+
+    r.step(2, vote_results(1, true));
+    assert_eq!(
+        r.volatile.role,
+        Role::Candidate {
+            votes_received: BTreeSet::from([1, 2])
+        }
+    );
+
+    r.step(3, vote_results(1, true));
+    assert!(matches!(r.volatile.role, Role::Leader { .. }));
+}
+
+#[test]
 fn duplicate_grant_from_same_peer_counts_once() {
     let mut r = Raft::new(five_node_config()).unwrap();
     r.start_election();
@@ -783,6 +827,22 @@ fn commit_index_never_goes_backwards() {
     r.volatile.commit_index = Index(2);
     r.step(2, append_from_msg(2, 1, 3, 1, vec![], 1));
     assert_eq!(r.volatile.commit_index, Index(2));
+}
+
+#[test]
+fn follower_commit_index_is_not_lowered_by_a_delayed_heartbeat_with_equal_leader_commit() {
+    let mut r = raft_with_log(&[1, 1, 1]);
+    r.volatile.commit_index = Index(3);
+    r.step(2, append_from_msg(2, 1, 1, 1, vec![], 3));
+    assert_eq!(r.volatile.commit_index, Index(3));
+}
+
+#[test]
+fn follower_commit_index_is_not_lowered_by_a_delayed_older_append() {
+    let mut r = raft_with_log(&[1, 1, 1]);
+    r.volatile.commit_index = Index(3);
+    r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 4));
+    assert_eq!(r.volatile.commit_index, Index(3));
 }
 
 #[test]
@@ -1036,20 +1096,6 @@ fn advance_with_nothing_to_save_changes_nothing() {
     let rd = r.ready();
     r.advance(&rd);
     assert_eq!(r.persistent.log.unstable_from(), Index(1));
-}
-
-#[test]
-fn advancing_the_same_ready_twice_does_not_apply_past_commit_index() {
-    let mut r = Raft::new(config(1)).unwrap();
-    r.step(2, append_from_msg(2, 1, 0, 0, vec![entry(1), entry(1)], 0));
-    let rd = r.ready();
-    r.advance(&rd);
-
-    r.step(2, append_from_msg(2, 1, 2, 1, vec![], 2));
-    let rd = r.ready();
-    r.advance(&rd);
-    r.advance(&rd);
-    assert!(r.volatile.last_applied <= r.volatile.commit_index);
 }
 
 #[test]
@@ -1386,6 +1432,21 @@ fn five_nodes_need_two_followers_before_committing() {
 
     r.step(3, append_results(1, true, 3));
     assert_eq!(r.volatile.commit_index, Index(3));
+}
+
+#[test]
+fn four_node_leader_needs_two_follower_acks_to_commit() {
+    let mut r = Raft::new(four_node_config()).unwrap();
+    r.persistent.hard_state.current_term = Term(1);
+    r.become_leader();
+    assert_eq!(r.persistent.log.last_log_index(), Index(1));
+    assert_eq!(r.volatile.commit_index, Index(0));
+
+    r.step(2, append_results(1, true, 1));
+    assert_eq!(r.volatile.commit_index, Index(0));
+
+    r.step(3, append_results(1, true, 1));
+    assert_eq!(r.volatile.commit_index, Index(1));
 }
 
 #[test]

@@ -339,9 +339,10 @@ impl Raft {
             .log
             .append_entries(args.prev_log_index, args.entries);
 
-        if args.leader_commit > self.volatile.commit_index {
-            self.volatile.commit_index = args.leader_commit.min(last_new);
-        }
+        self.volatile.commit_index = self
+            .volatile
+            .commit_index
+            .max(args.leader_commit.min(last_new));
 
         self.reply_append(from, true, last_new);
     }
