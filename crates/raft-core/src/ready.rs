@@ -7,4 +7,5 @@ pub struct Ready {
     pub entries: Vec<Entry>,
     pub messages: Vec<Envelope>,
     pub committed_entries: Vec<Entry>,
+    pub applied_to: Index,
 }
