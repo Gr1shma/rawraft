@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use thiserror::Error;
+
 use crate::{
     Command, Config, ConfigError, Entry, Envelope, HardState, Index, Message, NodeId,
     PersistentState, Role, Term, VolatileState,
@@ -20,7 +22,8 @@ pub struct Raft {
     outbox: Vec<Envelope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("not the leader (leader is {leader_id:?})")]
 pub struct NotLeader {
     pub leader_id: Option<NodeId>,
 }
@@ -318,7 +321,10 @@ impl Raft {
             self.reply_append(from, false, Index(0));
             return;
         }
-        debug_assert!(!matches!(self.volatile.role, Role::Leader { .. }));
+        if matches!(self.volatile.role, Role::Leader { .. }) {
+            // args.term == current_term: a leader cannot be superseded in its own term.
+            return;
+        }
         self.become_follower(self.persistent.hard_state.current_term);
         self.tick_elapsed = 0;
         self.volatile.leader_id = Some(args.leader_id);

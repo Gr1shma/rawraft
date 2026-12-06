@@ -799,6 +799,18 @@ fn candidate_steps_down_for_leader_of_same_term_and_keeps_its_vote() {
 }
 
 #[test]
+fn leader_ignores_append_entries_from_its_own_term() {
+    let mut r = leader();
+    let last_log_index = r.persistent.log.last_log_index();
+
+    r.step(2, append_from_msg(2, 1, 1, 1, vec![entry(1)], 0));
+
+    assert!(matches!(r.role(), Role::Leader { .. }));
+    assert_eq!(r.persistent.log.last_log_index(), last_log_index);
+    assert!(r.outbox.is_empty());
+}
+
+#[test]
 fn higher_term_append_entries_updates_term_and_clears_vote() {
     let mut r = Raft::new(config(1)).unwrap();
     r.persistent.hard_state.current_term = Term(1);
@@ -984,7 +996,7 @@ fn election_produces_hard_state_and_vote_requests() {
 fn ready_takes_the_outbox() {
     let mut r = Raft::new(config(1)).unwrap();
     r.start_election();
-    r.ready();
+    drop(r.ready());
     assert!(r.outbox.is_empty());
 }
 
@@ -1242,6 +1254,12 @@ fn candidate_propose_is_rejected() {
     assert_eq!(r.propose(vec![1]), Err(NotLeader { leader_id: None }));
     assert_eq!(r.persistent.log.last_log_index(), Index(0));
     assert!(r.outbox.is_empty());
+}
+
+#[test]
+fn not_leader_error_names_the_leader_hint() {
+    assert!(NotLeader { leader_id: Some(2) }.to_string().contains('2'));
+    assert!(NotLeader { leader_id: None }.to_string().contains("None"));
 }
 
 #[test]

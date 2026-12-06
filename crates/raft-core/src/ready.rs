@@ -1,6 +1,7 @@
 use crate::{Entry, Envelope, HardState, Index};
 
 #[derive(Debug)]
+#[must_use = "messages were moved out of the outbox; dropping this Ready loses them"]
 pub struct Ready {
     pub hard_state: Option<HardState>,
     pub entries_from: Index,

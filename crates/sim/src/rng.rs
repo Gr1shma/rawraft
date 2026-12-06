@@ -48,7 +48,7 @@ mod tests {
     }
 
     #[test]
-    fn different_seeds_gives_different_sequences() {
+    fn different_seeds_give_different_sequences() {
         let mut a = Rng::new(1);
         let mut b = Rng::new(2);
         assert_ne!(take(&mut a, 20), take(&mut b, 20));
@@ -72,7 +72,7 @@ mod tests {
     }
 
     #[test]
-    fn same_master_seed_and_fork_order_give_identical_childern() {
+    fn same_master_seed_and_fork_order_give_identical_children() {
         let mut m1 = Rng::new(99);
         let mut m2 = Rng::new(99);
         for _ in 0..4 {
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "below(0)")]
     fn below_zero_panics() {
         Rng::new(1).below(0);
     }
