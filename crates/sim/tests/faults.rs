@@ -1,39 +1,8 @@
 mod common;
 
-use common::{round, run, until_leader};
+use common::{delay_only, duplicating, everything, lossy, round, run, until_leader};
 use raft_core::NodeId;
 use sim::{Faults, cluster::Cluster};
-
-fn delay_only() -> Faults {
-    Faults {
-        min_delay: 0,
-        max_delay: 5,
-        ..Faults::default()
-    }
-}
-
-fn lossy() -> Faults {
-    Faults {
-        drop_percent: 20,
-        ..Faults::default()
-    }
-}
-
-fn duplicating() -> Faults {
-    Faults {
-        duplicate_percent: 30,
-        ..Faults::default()
-    }
-}
-
-fn everything() -> Faults {
-    Faults {
-        min_delay: 0,
-        max_delay: 5,
-        drop_percent: 15,
-        duplicate_percent: 15,
-    }
-}
 
 #[test]
 fn elections_survive_each_fault_mode() {

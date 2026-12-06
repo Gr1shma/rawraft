@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use raft_core::{NodeId, Term};
+use raft_core::{Entry, Index, Log, NodeId, Term};
 
 #[derive(Debug, Default)]
 pub struct ElectionSafety {
@@ -29,9 +29,112 @@ impl ElectionSafety {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct LogSafety {
+    committed: BTreeMap<Index, Entry>,
+    last_commit: BTreeMap<NodeId, Index>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogViolation {
+    LogMatching {
+        a: NodeId,
+        b: NodeId,
+        index: Index,
+    },
+    CommittedChanged {
+        node: NodeId,
+        index: Index,
+        recorded: Entry,
+        found: Entry,
+    },
+    CommitWentBack {
+        node: NodeId,
+        was: Index,
+        now: Index,
+    },
+    CommitBeyondLog {
+        node: NodeId,
+        commit: Index,
+        last: Index,
+    },
+}
+
+impl LogSafety {
+    pub fn observe(&mut self, nodes: &[(NodeId, Index, &Log)]) -> Result<(), LogViolation> {
+        Self::check_log_matching(nodes)?;
+        self.check_commit_safety(nodes)
+    }
+
+    fn check_log_matching(nodes: &[(NodeId, Index, &Log)]) -> Result<(), LogViolation> {
+        for (x, &(a_id, _, a)) in nodes.iter().enumerate() {
+            for &(b_id, _, b) in &nodes[x + 1..] {
+                let shared = a.last_log_index().0.min(b.last_log_index().0);
+                let common = (1..=shared)
+                    .rev()
+                    .find(|&i| a.term_at(Index(i)) == b.term_at(Index(i)));
+                if let Some(common) = common {
+                    for j in 1..=common {
+                        if a.entry_at(Index(j)) != b.entry_at(Index(j)) {
+                            return Err(LogViolation::LogMatching {
+                                a: a_id,
+                                b: b_id,
+                                index: Index(j),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_commit_safety(&mut self, nodes: &[(NodeId, Index, &Log)]) -> Result<(), LogViolation> {
+        for &(id, commit, log) in nodes {
+            let last = log.last_log_index();
+            if commit > last {
+                return Err(LogViolation::CommitBeyondLog {
+                    node: id,
+                    commit,
+                    last,
+                });
+            }
+            if let Some(&was) = self.last_commit.get(&id)
+                && commit < was
+            {
+                return Err(LogViolation::CommitWentBack {
+                    node: id,
+                    was,
+                    now: commit,
+                });
+            }
+            self.last_commit.insert(id, commit);
+
+            for i in 1..=commit.0 {
+                let index = Index(i);
+                let entry = log.entry_at(index).expect("commit is within the log");
+                if let Some(recorded) = self.committed.get(&index) {
+                    if recorded != entry {
+                        return Err(LogViolation::CommittedChanged {
+                            node: id,
+                            index,
+                            recorded: recorded.clone(),
+                            found: entry.clone(),
+                        });
+                    }
+                } else {
+                    self.committed.insert(index, entry.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raft_core::Command;
 
     #[test]
     fn consistent_reports_are_ok() {
@@ -74,6 +177,167 @@ mod tests {
                 second: 3
             }),
             "first leader is kept"
+        );
+    }
+
+    fn entry(term: u64, byte: u8) -> Entry {
+        Entry {
+            term: Term(term),
+            command: Command::Data(vec![byte]),
+        }
+    }
+
+    fn log(entries: &[(u64, u8)]) -> Log {
+        let mut log = Log::new();
+        for &(term, byte) in entries {
+            log.append(entry(term, byte));
+        }
+        log
+    }
+
+    #[test]
+    fn consistent_logs_and_commits_are_ok() {
+        // (name, node a entries, node b entries, commit index reported by both)
+        type Case<'a> = (&'a str, &'a [(u64, u8)], &'a [(u64, u8)], u64);
+        let cases: &[Case] = &[
+            (
+                "identical logs",
+                &[(1, 1), (1, 1), (2, 2)],
+                &[(1, 1), (1, 1), (2, 2)],
+                3,
+            ),
+            ("identical empty logs", &[], &[], 0),
+            (
+                "legal divergence with different terms after the shared entry",
+                &[(1, 1), (1, 1), (2, 2)],
+                &[(1, 1), (3, 3), (3, 3)],
+                1,
+            ),
+        ];
+
+        for &(name, a_entries, b_entries, commit) in cases {
+            let a = log(a_entries);
+            let b = log(b_entries);
+            let mut safety = LogSafety::default();
+            assert_eq!(
+                safety.observe(&[(1, Index(commit), &a), (2, Index(commit), &b)]),
+                Ok(()),
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_matching_violations_are_reported() {
+        // (name, node a entries, node b entries, want index)
+        type Case<'a> = (&'a str, &'a [(u64, u8)], &'a [(u64, u8)], u64);
+        let cases: &[Case] = &[
+            (
+                "term 2 sits at index 3 in both but index 2 differs",
+                &[(1, 1), (1, 1), (2, 2)],
+                &[(1, 1), (2, 2), (2, 2)],
+                2,
+            ),
+            (
+                "the same index and term but different command bytes",
+                &[(1, 1), (1, 2)],
+                &[(1, 1), (1, 3)],
+                2,
+            ),
+        ];
+
+        for &(name, a_entries, b_entries, want_index) in cases {
+            let a = log(a_entries);
+            let b = log(b_entries);
+            let mut safety = LogSafety::default();
+            assert_eq!(
+                safety.observe(&[(1, Index(0), &a), (2, Index(0), &b)]),
+                Err(LogViolation::LogMatching {
+                    a: 1,
+                    b: 2,
+                    index: Index(want_index),
+                }),
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_committed_entry_that_later_changes_is_a_violation() {
+        // (name, node that later reports a different entry)
+        let cases: &[(&str, NodeId)] = &[("the same node", 1), ("another node", 2)];
+
+        for &(name, node) in cases {
+            let first = log(&[(1, 1), (1, 2)]);
+            let mut safety = LogSafety::default();
+            assert_eq!(
+                safety.observe(&[(1, Index(2), &first)]),
+                Ok(()),
+                "case {name}: first observation"
+            );
+
+            let changed = log(&[(1, 1), (1, 9)]);
+            assert_eq!(
+                safety.observe(&[(node, Index(2), &changed)]),
+                Err(LogViolation::CommittedChanged {
+                    node,
+                    index: Index(2),
+                    recorded: entry(1, 2),
+                    found: entry(1, 9),
+                }),
+                "case {name}: the committed entry changed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_commit_index_that_goes_down_is_a_violation() {
+        let entries = log(&[(1, 1), (1, 2)]);
+        let mut safety = LogSafety::default();
+        assert_eq!(
+            safety.observe(&[(1, Index(2), &entries)]),
+            Ok(()),
+            "first observation"
+        );
+        assert_eq!(
+            safety.observe(&[(1, Index(1), &entries)]),
+            Err(LogViolation::CommitWentBack {
+                node: 1,
+                was: Index(2),
+                now: Index(1),
+            }),
+            "commit went back"
+        );
+    }
+
+    #[test]
+    fn a_commit_index_beyond_the_log_is_a_violation() {
+        let entries = log(&[(1, 1)]);
+        let mut safety = LogSafety::default();
+        assert_eq!(
+            safety.observe(&[(1, Index(5), &entries)]),
+            Err(LogViolation::CommitBeyondLog {
+                node: 1,
+                commit: Index(5),
+                last: Index(1),
+            }),
+            "commit beyond the log"
+        );
+    }
+
+    #[test]
+    fn new_commits_are_learned_across_observations() {
+        let entries = log(&[(1, 1), (1, 1)]);
+        let mut safety = LogSafety::default();
+        assert_eq!(
+            safety.observe(&[(1, Index(1), &entries)]),
+            Ok(()),
+            "first commit"
+        );
+        assert_eq!(
+            safety.observe(&[(1, Index(2), &entries)]),
+            Ok(()),
+            "commit advanced"
         );
     }
 }

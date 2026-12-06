@@ -201,6 +201,22 @@ fn accessors_report_role_and_leader_through_a_transition() {
     assert_eq!(r.leader_id(), Some(1), "leader reports its own id");
 }
 
+#[test]
+fn accessors_report_commit_index_and_log() {
+    let fresh = Raft::new(config(1)).unwrap();
+    assert_eq!(fresh.commit_index(), Index(0), "fresh: commit index");
+    assert_eq!(fresh.log().last_log_index(), Index(0), "fresh: empty log");
+
+    let single = Config {
+        peers: vec![],
+        ..config(1)
+    };
+    let mut r = Raft::new(single).unwrap();
+    r.start_election();
+    assert_eq!(r.commit_index(), Index(1), "elected: commit index");
+    assert_eq!(r.log().last_log_index(), Index(1), "elected: log index");
+}
+
 // randomness
 
 #[test]

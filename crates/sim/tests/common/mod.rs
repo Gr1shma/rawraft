@@ -1,10 +1,41 @@
 #![allow(dead_code)]
 
 use raft_core::{NodeId, Term};
-use sim::cluster::Cluster;
+use sim::{Faults, cluster::Cluster};
 
 pub const MAX_ROUNDS: usize = 500;
 pub const MAX_DELIVERIES: usize = 10_000;
+
+pub fn delay_only() -> Faults {
+    Faults {
+        min_delay: 0,
+        max_delay: 5,
+        ..Faults::default()
+    }
+}
+
+pub fn lossy() -> Faults {
+    Faults {
+        drop_percent: 20,
+        ..Faults::default()
+    }
+}
+
+pub fn duplicating() -> Faults {
+    Faults {
+        duplicate_percent: 30,
+        ..Faults::default()
+    }
+}
+
+pub fn everything() -> Faults {
+    Faults {
+        min_delay: 0,
+        max_delay: 5,
+        drop_percent: 15,
+        duplicate_percent: 15,
+    }
+}
 
 pub fn run(cluster: &mut Cluster, seed: u64, n: usize) {
     for _ in 0..n {

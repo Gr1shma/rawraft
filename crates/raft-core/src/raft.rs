@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::{
-    Command, Config, ConfigError, Entry, Envelope, HardState, Index, Message, NodeId,
+    Command, Config, ConfigError, Entry, Envelope, HardState, Index, Log, Message, NodeId,
     PersistentState, Role, Term, VolatileState,
     message::{AppendEntriesArgs, AppendEntriesResults, RequestVoteArgs, RequestVoteResults},
     ready::Ready,
@@ -48,6 +48,14 @@ impl Raft {
 
     pub fn id(&self) -> NodeId {
         self.config.id
+    }
+
+    pub fn commit_index(&self) -> Index {
+        self.volatile.commit_index
+    }
+
+    pub fn log(&self) -> &Log {
+        &self.persistent.log
     }
 
     pub fn role(&self) -> &Role {

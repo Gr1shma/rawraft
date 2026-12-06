@@ -1,14 +1,15 @@
 use std::{collections::BTreeMap, mem::take};
 
-use raft_core::{Config, NodeId, Raft, Role, Term};
+use raft_core::{Config, Index, Log, NodeId, NotLeader, Raft, Role, Term};
 
-use crate::{ElectionSafety, Faults, Network, Stats, rng::Rng};
+use crate::{ElectionSafety, Faults, LogSafety, Network, Stats, rng::Rng};
 
 #[derive(Debug)]
 pub struct Cluster {
     nodes: BTreeMap<NodeId, Raft>,
     network: Network,
     checker: ElectionSafety,
+    log_checker: LogSafety,
     seed: u64,
 }
 
@@ -41,6 +42,7 @@ impl Cluster {
             nodes,
             network: Network::new(rng, faults),
             checker: ElectionSafety::default(),
+            log_checker: LogSafety::default(),
             seed,
         }
     }
@@ -62,6 +64,55 @@ impl Cluster {
                 );
             }
         }
+
+        let views: Vec<(NodeId, Index, &Log)> = self
+            .nodes
+            .iter()
+            .map(|(&id, node)| (id, node.commit_index(), node.log()))
+            .collect();
+        if let Err(violation) = self.log_checker.observe(&views) {
+            panic!(
+                "log safety violated, seed {seed}: {violation:?}",
+                seed = self.seed
+            );
+        }
+    }
+
+    pub fn propose(&mut self, id: NodeId, data: Vec<u8>) -> Result<Index, NotLeader> {
+        let result = self
+            .nodes
+            .get_mut(&id)
+            .expect("propose: unknown node")
+            .propose(data);
+        self.flush(id);
+        self.check_safety();
+        result
+    }
+
+    pub fn propose_to_leader(&mut self, data: Vec<u8>) -> Option<(NodeId, Index)> {
+        let mut best: Option<(NodeId, Term)> = None;
+        for (id, term) in self.leaders() {
+            let better = match best {
+                None => true,
+                Some((best_id, best_term)) => {
+                    term > best_term || (term == best_term && id < best_id)
+                }
+            };
+            if better {
+                best = Some((id, term));
+            }
+        }
+        let (id, _) = best?;
+        let index = self.propose(id, data).ok()?;
+        Some((id, index))
+    }
+
+    pub fn node(&self, id: NodeId) -> &Raft {
+        self.nodes.get(&id).expect("node: unknown node")
+    }
+
+    pub fn ids(&self) -> Vec<NodeId> {
+        self.nodes.keys().copied().collect()
     }
 
     fn flush(&mut self, id: NodeId) {
