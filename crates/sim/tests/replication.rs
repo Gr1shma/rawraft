@@ -38,6 +38,11 @@ fn perfect_network_all_nodes_end_with_the_same_log() {
                 log.last_log_index(),
                 "seed {seed}: node {id} commit index does not cover its log"
             );
+            assert_eq!(
+                cluster.applied(id),
+                log.entries_from(Index(1)),
+                "seed {seed}: node {id} applied sequence differs from its log"
+            );
         }
     }
 }
@@ -60,6 +65,14 @@ fn proposals_under_faults_never_violate_safety() {
                 cluster.stats().dropped > 0,
                 "size {size}, seed {seed}: nothing was dropped"
             );
+            assert!(
+                cluster
+                    .ids()
+                    .iter()
+                    .any(|&id| cluster.applied(id).len() > 1),
+                "seed {seed}: nothing was applied, so the applied-sequence check proved nothing"
+            );
+
             let highest = cluster
                 .ids()
                 .into_iter()

@@ -14,6 +14,33 @@ pub struct Violation {
     pub second: NodeId,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ApplyViolation {
+    pub node: NodeId,
+    pub position: usize,
+    pub found: Entry,
+    pub expected: Entry,
+}
+
+pub fn check_applied(applied: &BTreeMap<NodeId, Vec<Entry>>) -> Result<(), ApplyViolation> {
+    let Some(longest) = applied.values().max_by_key(|seq| seq.len()) else {
+        return Ok(());
+    };
+    for (&node, seq) in applied {
+        for (position, entry) in seq.iter().enumerate() {
+            if entry != &longest[position] {
+                return Err(ApplyViolation {
+                    node,
+                    position,
+                    found: entry.clone(),
+                    expected: longest[position].clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ElectionSafety {
     pub fn observe(&mut self, term: Term, leader: NodeId) -> Result<(), Violation> {
         let first = *self.leaders.entry(term).or_insert(leader);
@@ -339,5 +366,78 @@ mod tests {
             Ok(()),
             "commit advanced"
         );
+    }
+
+    fn seqs(nodes: &[(NodeId, Vec<Entry>)]) -> BTreeMap<NodeId, Vec<Entry>> {
+        nodes.iter().cloned().collect()
+    }
+
+    #[test]
+    fn consistent_applied_sequences_are_accepted() {
+        let (a, b, c) = (entry(1, 1), entry(1, 2), entry(2, 3));
+        let cases = [
+            ("no nodes", seqs(&[])),
+            ("all empty", seqs(&[(1, vec![]), (2, vec![])])),
+            (
+                "identical",
+                seqs(&[
+                    (1, vec![a.clone(), b.clone()]),
+                    (2, vec![a.clone(), b.clone()]),
+                ]),
+            ),
+            (
+                "shorter prefix and an empty node",
+                seqs(&[
+                    (1, vec![a.clone(), b.clone(), c.clone()]),
+                    (2, vec![a.clone()]),
+                    (3, vec![]),
+                ]),
+            ),
+        ];
+        for (name, applied) in cases {
+            assert_eq!(check_applied(&applied), Ok(()), "case {name}");
+        }
+    }
+
+    #[test]
+    fn a_different_entry_at_the_same_position_is_a_violation() {
+        let (a, b, c) = (entry(1, 1), entry(1, 2), entry(2, 3));
+        let applied = seqs(&[
+            (1, vec![a.clone(), b.clone(), c.clone()]),
+            (2, vec![a, c.clone()]),
+        ]);
+        assert_eq!(
+            check_applied(&applied),
+            Err(ApplyViolation {
+                node: 2,
+                position: 1,
+                found: c,
+                expected: b
+            })
+        );
+    }
+
+    #[test]
+    fn a_duplicated_entry_is_a_violation() {
+        let (a, b, c) = (entry(1, 1), entry(1, 2), entry(2, 3));
+        let applied = seqs(&[
+            (1, vec![a.clone(), b.clone(), c]),
+            (2, vec![a.clone(), a.clone()]),
+        ]);
+        assert_eq!(
+            check_applied(&applied),
+            Err(ApplyViolation {
+                node: 2,
+                position: 1,
+                found: a,
+                expected: b
+            })
+        );
+    }
+
+    #[test]
+    fn equal_length_sequences_that_differ_are_a_violation() {
+        let applied = seqs(&[(1, vec![entry(1, 1)]), (2, vec![entry(1, 2)])]);
+        assert!(check_applied(&applied).is_err());
     }
 }

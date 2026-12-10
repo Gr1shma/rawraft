@@ -1,12 +1,13 @@
 use std::{collections::BTreeMap, mem::take};
 
-use raft_core::{Config, Index, Log, NodeId, NotLeader, Raft, Role, Term};
+use raft_core::{Config, Entry, Index, Log, NodeId, NotLeader, Raft, Role, Term};
 
-use crate::{ElectionSafety, Faults, LogSafety, Network, Stats, rng::Rng};
+use crate::{ElectionSafety, Faults, LogSafety, Network, Stats, check_applied, rng::Rng};
 
 #[derive(Debug)]
 pub struct Cluster {
     nodes: BTreeMap<NodeId, Raft>,
+    applied: BTreeMap<NodeId, Vec<Entry>>,
     network: Network,
     checker: ElectionSafety,
     log_checker: LogSafety,
@@ -44,6 +45,7 @@ impl Cluster {
             checker: ElectionSafety::default(),
             log_checker: LogSafety::default(),
             seed,
+            applied: ids.iter().map(|&id| (id, Vec::new())).collect(),
         }
     }
 
@@ -73,6 +75,13 @@ impl Cluster {
         if let Err(violation) = self.log_checker.observe(&views) {
             panic!(
                 "log safety violated, seed {seed}: {violation:?}",
+                seed = self.seed
+            );
+        }
+
+        if let Err(violation) = check_applied(&self.applied) {
+            panic!(
+                "state machine safety violated, seed {seed}: {violation:?}",
                 seed = self.seed
             );
         }
@@ -118,6 +127,10 @@ impl Cluster {
     fn flush(&mut self, id: NodeId) {
         let node = self.nodes.get_mut(&id).expect("flush: unknown node");
         let mut rd = node.ready();
+        self.applied
+            .get_mut(&id)
+            .expect("flush: no applied list for node")
+            .extend_from_slice(&rd.committed_entries);
         for envelope in take(&mut rd.messages) {
             self.network.send(envelope);
         }
@@ -162,5 +175,9 @@ impl Cluster {
 
     pub fn pending_len(&self) -> usize {
         self.network.pending_len()
+    }
+
+    pub fn applied(&self, id: NodeId) -> &[Entry] {
+        &self.applied[&id]
     }
 }
