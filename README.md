@@ -18,7 +18,7 @@ A small key-value store in Rust with Raft written from scratch, plus a server an
 - [x] Seeded RNG, cluster and election safety check
 - [x] Faulty network
 - [x] Log and commit safety checks
-- [ ] Replicated key-value state check
+- [x] Replicated key-value state check
 
 ### Persistence
 - [ ] Saving term, vote and log to disk
