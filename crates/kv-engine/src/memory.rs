@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{Command, Engine, Response};
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemEngine {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
@@ -12,6 +12,10 @@ impl MemEngine {
         MemEngine {
             data: BTreeMap::new(),
         }
+    }
+
+    pub fn clone_state(&self) -> Self {
+        self.clone()
     }
 }
 

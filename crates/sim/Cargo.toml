@@ -8,3 +8,6 @@ workspace = true
 
 [dependencies]
 raft-core = { path = "../raft-core" }
+
+[dev-dependencies]
+kv-engine = { path = "../kv-engine" }
