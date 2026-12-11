@@ -217,6 +217,139 @@ fn accessors_report_commit_index_and_log() {
     assert_eq!(r.log().last_log_index(), Index(1), "elected: log index");
 }
 
+// restore
+
+fn saved(term: u64, voted_for: Option<NodeId>) -> HardState {
+    HardState {
+        current_term: Term(term),
+        voted_for,
+    }
+}
+
+fn entries(terms: &[u64]) -> Vec<Entry> {
+    terms.iter().map(|&t| entry(t)).collect()
+}
+
+#[test]
+fn restore_rebuilds_durable_state_and_resets_volatile_state() {
+    let mut r = Raft::restore(config(7), saved(2, Some(2)), entries(&[1, 1, 2])).unwrap();
+
+    assert_eq!(r.current_term(), Term(2), "term");
+    assert_eq!(r.persistent.hard_state.voted_for, Some(2), "vote");
+    assert_eq!(r.log().last_log_index(), Index(3), "log length");
+    assert_eq!(r.commit_index(), Index(0), "commit index");
+    assert_eq!(r.volatile.last_applied, Index(0), "last applied");
+    assert_eq!(r.role(), &Role::Follower, "role");
+    assert_eq!(r.leader_id(), None, "leader id");
+    assert_eq!(r.tick_elapsed, 0, "tick elapsed");
+    assert!(r.outbox.is_empty(), "outbox");
+
+    let rd = r.ready();
+    assert_eq!(rd.hard_state, None, "nothing new to save");
+    assert_eq!(rd.entries_from, Index(4), "entries from");
+    assert!(rd.entries.is_empty(), "no entries to re-save");
+    assert!(rd.messages.is_empty(), "no messages");
+    assert!(rd.committed_entries.is_empty(), "nothing to apply");
+}
+
+#[test]
+fn restore_draws_its_first_timeout_from_the_config_seed() {
+    for seed in [1, 2, 3, 99] {
+        let fresh = Raft::new(config(seed)).unwrap();
+        let restored = Raft::restore(config(seed), saved(0, None), vec![]).unwrap();
+        assert_eq!(
+            restored.election_timeout, fresh.election_timeout,
+            "seed {seed}: first timeout"
+        );
+        assert!(
+            (10..=20).contains(&restored.election_timeout),
+            "seed {seed}: in range"
+        );
+    }
+}
+
+#[test]
+fn a_restored_node_saves_only_what_changes_after_the_restore() {
+    let mut r = Raft::restore(config(1), saved(2, None), entries(&[1, 2])).unwrap();
+    r.start_election();
+
+    let rd = r.ready();
+    assert_eq!(rd.hard_state, Some(saved(3, Some(1))), "new term and vote");
+    assert_eq!(
+        rd.entries_from,
+        Index(3),
+        "restored entries are not resaved"
+    );
+    assert!(rd.entries.is_empty(), "no entries to save");
+    assert_eq!(rd.messages.len(), 2, "request votes");
+}
+
+#[test]
+fn restore_rejects_corrupt_or_invalid_input() {
+    let self_in_peers = Config {
+        peers: vec![1],
+        ..config(1)
+    };
+
+    // (name, config, hard state, entry terms, want error)
+    let cases: Vec<(&str, Config, HardState, &[u64], RestoreError)> = vec![
+        (
+            "invalid config",
+            self_in_peers,
+            saved(1, None),
+            &[],
+            RestoreError::Config(ConfigError::SelfInPeers),
+        ),
+        (
+            "terms decrease",
+            config(1),
+            saved(3, None),
+            &[1, 2, 1],
+            RestoreError::TermsDecrease { index: Index(3) },
+        ),
+        (
+            "last entry above current term",
+            config(1),
+            saved(1, None),
+            &[1, 2],
+            RestoreError::EntryTermAboveCurrent {
+                index: Index(2),
+                entry_term: Term(2),
+                current_term: Term(1),
+            },
+        ),
+        (
+            "vote for a stranger",
+            config(1),
+            saved(1, Some(9)),
+            &[1],
+            RestoreError::UnknownVote { node_id: 9 },
+        ),
+    ];
+
+    for (name, cfg, hard_state, terms, want) in cases {
+        let err = Raft::restore(cfg, hard_state, entries(terms)).unwrap_err();
+        assert_eq!(err, want, "case {name}");
+    }
+}
+
+#[test]
+fn restore_accepts_the_edges_of_valid_input() {
+    // (name, hard state, entry terms)
+    let cases: &[(&str, HardState, &[u64])] = &[
+        ("empty state", saved(0, None), &[]),
+        ("equal terms", saved(2, None), &[2, 2, 2]),
+        ("last term equals current term", saved(2, Some(1)), &[1, 2]),
+        ("vote for self", saved(1, Some(1)), &[1]),
+        ("vote for a peer", saved(1, Some(3)), &[1]),
+    ];
+
+    for (name, hard_state, terms) in cases {
+        let r = Raft::restore(config(1), hard_state.clone(), entries(terms));
+        assert!(r.is_ok(), "case {name}: {:?}", r.err());
+    }
+}
+
 // randomness
 
 #[test]

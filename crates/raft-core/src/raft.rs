@@ -28,6 +28,22 @@ pub struct NotLeader {
     pub leader_id: Option<NodeId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RestoreError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("entry {index:?} has a lower term than the entry before it")]
+    TermsDecrease { index: Index },
+    #[error("entry {index:?} has term {entry_term:?}, above the current term {current_term:?}")]
+    EntryTermAboveCurrent {
+        index: Index,
+        entry_term: Term,
+        current_term: Term,
+    },
+    #[error("voted for node {node_id}, which is not in this cluster")]
+    UnknownVote { node_id: NodeId },
+}
+
 impl Raft {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         config.validate()?;
@@ -51,6 +67,45 @@ impl Raft {
 
         raft.election_timeout = raft.random_election_timeout();
         raft
+    }
+
+    pub fn restore(
+        config: Config,
+        hard_state: HardState,
+        entries: Vec<Entry>,
+    ) -> Result<Self, RestoreError> {
+        config.validate()?;
+
+        for (i, pair) in entries.windows(2).enumerate() {
+            if pair[1].term < pair[0].term {
+                return Err(RestoreError::TermsDecrease {
+                    index: Index(i as u64 + 2),
+                });
+            }
+        }
+
+        if let Some(last) = entries.last()
+            && last.term > hard_state.current_term
+        {
+            return Err(RestoreError::EntryTermAboveCurrent {
+                index: Index(entries.len() as u64),
+                entry_term: last.term,
+                current_term: hard_state.current_term,
+            });
+        }
+
+        if let Some(node_id) = hard_state.voted_for
+            && node_id != config.id
+            && !config.peers.contains(&node_id)
+        {
+            return Err(RestoreError::UnknownVote { node_id });
+        }
+
+        Ok(Self::from_parts(
+            config,
+            hard_state,
+            Log::from_entries(entries),
+        ))
     }
 
     pub fn id(&self) -> NodeId {

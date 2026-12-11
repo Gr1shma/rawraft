@@ -86,6 +86,14 @@ impl Log {
         let keep = index.0.saturating_sub(1) as usize;
         self.entries.truncate(keep);
     }
+
+    pub fn from_entries(entries: Vec<Entry>) -> Self {
+        let unstable_from = Index(entries.len() as u64 + 1);
+        Log {
+            entries,
+            unstable_from,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +352,27 @@ mod tests {
                 entry_terms(log.entries_from(log.unstable_from())),
                 want_pending,
                 "case {name}: unsaved entries"
+            );
+        }
+    }
+
+    #[test]
+    fn from_entries_marks_every_entry_as_saved() {
+        // (name, terms, want last index, want unstable_from)
+        let cases: &[(&str, &[u64], u64, u64)] =
+            &[("empty", &[], 0, 1), ("three entries", &[1, 1, 2], 3, 4)];
+
+        for &(name, ts, want_last, want_unstable) in cases {
+            let log = Log::from_entries(ts.iter().map(|&t| entry(t)).collect());
+            assert_eq!(log.last_log_index(), Index(want_last), "case {name}: last");
+            assert_eq!(
+                log.unstable_from(),
+                Index(want_unstable),
+                "case {name}: unstable_from"
+            );
+            assert!(
+                log.entries_from(log.unstable_from()).is_empty(),
+                "case {name}: nothing to save"
             );
         }
     }
