@@ -31,19 +31,26 @@ pub struct NotLeader {
 impl Raft {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         config.validate()?;
+        Ok(Self::from_parts(config, HardState::default(), Log::new()))
+    }
+
+    fn from_parts(config: Config, hard_state: HardState, log: Log) -> Self {
         let seed = config.seed;
+        let last_saved = hard_state.clone();
+
         let mut raft = Raft {
             config,
-            persistent: PersistentState::default(),
+            persistent: PersistentState { hard_state, log },
             volatile: VolatileState::default(),
-            last_saved: HardState::default(),
+            last_saved,
             rng: seed,
             election_timeout: 0,
             tick_elapsed: 0,
             outbox: Vec::new(),
         };
+
         raft.election_timeout = raft.random_election_timeout();
-        Ok(raft)
+        raft
     }
 
     pub fn id(&self) -> NodeId {
